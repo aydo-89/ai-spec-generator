@@ -304,6 +304,8 @@ def test_moved_template_rows_are_followed_and_mapping_does_not_leak():
      {'Upper': 'brown suede', 'Lining': 'tan pile', 'Outsole': 'TPR', 'Midsole': 'EVA'}),
     ('Upper: Suede\nAssembly stitching:\nUpper: 360\nOutsole: M63', 'TPR',
      {'Upper': 'Suede', 'Reg Stitching': 'Upper: 360; Outsole: M63', 'Outsole': 'TPR'}),
+    ('Upper: Suede\nStitching:\nVamp: M63-360\nSole: tan M20', 'TPR',
+     {'Upper': 'Suede', 'Reg Stitching': 'Vamp: M63-360; Sole: tan M20', 'Outsole': 'TPR'}),
     ('Assembly stitching:\nUpper: Suede', '', {'Upper': 'Suede'}),
     ('Lining: Pile\nHeel tab:\nBlack TPU', '', {'Lining': 'Pile', 'Other': 'Heel tab: Black TPU'}),
     ('', '', {}),
@@ -468,10 +470,12 @@ def test_lining_column_is_parsed_on_its_own():
     ('MB2, black', None, 'MB2 color tan', {'H6': 'MB2', 'H19': 'Upper material: black'}),
     (None, 'Black TPR, 4mm', 'Black TPR 6mm', {'H14': 'Black TPR', 'H19': 'Sole material: 4mm'}),
     ('Upper: W9001 suede; 1.2mm', None, 'W9001 suede 1.4mm', {'H6': 'W9001 suede; 1.2mm'}),
+    ('Upper: MB2\nBrown suede overlay', 'EVA22, 10mm heel', ['MB2 color tan', 'EVA22 5mm grey EVA'],
+     {'H6': 'MB2 color tan; Brown suede overlay', 'H14': 'EVA22 5mm grey EVA', 'H19': 'Sole material: 10mm heel'}),
     ('Upper: MB2\nColor: tan', None, 'MB2 color tan', {'H6': 'MB2 color tan; Color: tan'}),
 ])
 def test_match_may_not_contradict_the_rest_of_the_cell(upper, sole, bom, expected):
-    ws = only(sample(upper=upper, sole=sole), bom=[bom])
+    ws = only(sample(upper=upper, sole=sole), bom=[bom] if isinstance(bom, str) else bom)
     assert {ref: ws[ref].value for ref in expected} == expected
 
 
@@ -488,6 +492,8 @@ def test_validator_cannot_drop_or_shorten_values():
     assert p.validate_materials('', '', {'Upper': 'Felt', 'Other': 'Ring: Brass ring'}) == {
         'Upper': 'Felt', 'Hardware': 'Brass ring'}
     for draft, reply, expected in [
+        ({'Upper': 'Black suede', 'Other': 'Tongue: black nylon'},
+         *[{'Upper': 'Black suede; Tongue: black nylon'}] * 2),
         ({'Upper': 'Tan Suede 1.2mm', 'Lining': 'Tan Felt 1.2mm'},
          {'Upper': 'Tan Suede 1.2mm', 'Lining': 'Tan Felt'}, None),
         ({'Upper': 'Brown Suede', 'Other': 'Heel tab: Brown Suede'}, {'Upper': 'Brown Suede', 'Other': ''}, None),
@@ -496,6 +502,12 @@ def test_validator_cannot_drop_or_shorten_values():
     ]:
         p.client = StubClient(reply)
         assert p.validate_materials('', '', draft) == (expected or draft)
+
+
+@pytest.mark.parametrize('upper,color', [
+    ('Upper: MB2', 'Tan'), ('Upper: Gold brushed grey suede', 'Grey'), ('Upper: Suede', 'Natural')])
+def test_offline_color_comes_from_the_upper(upper, color):
+    assert only(sample(upper=upper, lining='Cream pile'), bom=['MB2 color tan'])['L3'].value == color
 
 
 def test_long_cells_parse_quickly():

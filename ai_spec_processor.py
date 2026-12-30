@@ -35,7 +35,7 @@ LABEL_ALIASES = {
     'sock material': ('Sock (topcover)', False), 'topcover': ('Sock (topcover)', False),
     'upper lining': ('Lining', False), 'midsole/footbed foam': ('Midsole', False),
     'sock stamp': ('Sock Label', False), 'sock print': ('Sock Label', False),
-    'regular stitching': ('Reg Stitching', False), 'assembly stitching': ('Reg Stitching', False),
+    'stitching': ('Reg Stitching', False), 'regular stitching': ('Reg Stitching', False), 'assembly stitching': ('Reg Stitching', False),
     'small stitching': ('Reg Stitching', True), 'ball stitching': ('Detail Stitching', True),
     'ornament': ('Hardware', True), 'hardware/ornament': ('Hardware', False),
     'eyelet': ('Hardware', True), 'binding': ('Trim', True), 'laces': ('Trim', True), 'elastic': ('Trim', True),
@@ -77,7 +77,7 @@ INLINE_LABEL_RE = re.compile(
     + ''.join(rf'(?<!\b{w})' for w in ('and', 'main', 'with', 'for', 'of', 'to', 'on', 'the', 'match', 'matching'))
     + rf'(?<!&)(?P<space>\s))\s*(?P<label>{_KNOWN}(?:\s*[/+]\s*{_KNOWN})*)\s*:', re.IGNORECASE)
 FIRST_LABEL_RE = re.compile(rf'\s*(?P<label>(?i:{_COMBINED})|{LABEL})\s*:')
-THREAD_RE = re.compile(r'[Mm]?\d+(?:[\s-]+[Mm]?\d+)*')  # thread numbers: "360", "M63 - 360"
+THREAD_RE = re.compile(r'\bm?\d+\b', re.IGNORECASE)  # thread numbers: "360", "M63"
 
 
 def cell_text(value) -> str:
@@ -182,6 +182,12 @@ def adds_conflict(raw: str, candidate: str, by_code: bool = False) -> bool:
     added = material_tokens(CROSS_REF_RE.sub(' ', candidate)) - raw_tokens
     return bool(added & CONTRARY_WORDS) or bool(added & COMPONENT_WORDS and not by_code) or (
         bool(added & COLOR_WORDS) and not (by_code and not raw_tokens & COLOR_WORDS))
+
+
+def is_thread(text: str) -> bool:
+    """True for thread numbers with or without a color, such as "M63 - 360" or "black 360"."""
+    words = re.findall(r'[a-z]+', THREAD_RE.sub(' ', text.lower()))
+    return bool(THREAD_RE.search(text)) and all(w in COLOR_WORDS for w in words)
 
 
 def names_material(text: str) -> bool:
@@ -440,7 +446,7 @@ Return ONLY valid JSON with ALL information categorized:
                 pending = None
                 if known and known[0] == 'Upper' and default == 'Lining':
                     known = ('Lining', True)  # the upper part of the lining
-                if group_open and 'Stitching' in current and THREAD_RE.fullmatch(value):
+                if group_open and 'Stitching' in current and is_thread(value):
                     keep_label = True  # thread numbers listed per component
                 elif known:
                     current, keep_label = known
@@ -678,8 +684,10 @@ Return ONLY the color name (one or two words max):"""
             
         except Exception as e:
             logger.warning(f"Color inference error: {e}")
-            # Read the first color word, Upper first, before using the documented default
-            for text in [materials_dict.get('Upper', '')] + list(materials_dict.values()):
+            # Read the first color word of the Upper, expanding a bare code through the BOM. Another
+            # component's color would be misleading, so it is used only when there is no Upper.
+            upper = materials_dict.get('Upper', '')
+            for text in [upper, self.standardize_material(upper).standardized] if upper else materials_dict.values():
                 for word in re.findall(r'[a-z]+', text.lower().replace('gray', 'grey')):
                     if word in COLOR_WORDS - FINISH_WORDS:
                         return word.capitalize()
@@ -736,7 +744,10 @@ INITIAL JSON:
                 category_words = {t for k in corrected for t in material_tokens(k)}
                 for k, v in draft.items():
                     now = corrected.get(k, '')
-                    if any(after[t] < before[t] for t in tokens(v) - material_tokens(now) - category_words):
+                    moved = any(tokens(v) <= material_tokens(new)
+                                and not tokens(v) <= material_tokens(draft.get(other, ''))
+                                for other, new in corrected.items() if other != k)
+                    if not moved and any(after[t] < before[t] for t in tokens(v) - material_tokens(now) - category_words):
                         corrected[k] = v if material_tokens(now) <= material_tokens(v) else join_text(now, v)
                 return corrected
         except Exception as e:
@@ -928,10 +939,13 @@ JSON:\n{json.dumps(parsed_dict, ensure_ascii=False)}"""
                         """Match each listed item on its own so one extra detail does not block the rest"""
                         whole = ' '.join(text.lower().split()) in self.exact_lookup
                         # Comma-separated leftovers of an unlabelled cell sit in Other
-                        rest = [t for t in parsed_materials.get('Other', '').split('; ')
-                                if column and t.startswith(f'{column} material: ')]
-                        context = join_text(text, *rest)
-                        matches = [self.standardize_material(t, model=model, context=context)
+                        prefix = f'{column} material: '
+                        rest = [t[len(prefix):] for t in parsed_materials.get('Other', '').split('; ')
+                                if column and t.startswith(prefix)]
+                        # Bare colors and sizes describe the item beside them; other materials do not
+                        details = [t for t in text.split('; ') + rest if not names_material(t)
+                                   or normalize_label(t.partition(':')[0]) in QUALIFIER_LABELS]
+                        matches = [self.standardize_material(t, model=model, context=join_text(t, *details))
                                    for t in ([text] if whole else text.split('; '))]
                         for match in matches:
                             update_stats(match.method)
