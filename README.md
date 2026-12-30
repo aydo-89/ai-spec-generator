@@ -53,6 +53,8 @@ streamlit run app.py
   - Sample Order No.
   - Upper (material descriptions)
   - Sole (ref # only) or Sole
+- **Optional column**: Lining
+- Only the first sheet with a `Sample Name` header is processed; other sample sheets are reported as warnings
 
 ### 2. Spec Template (Excel)
 - Your blank specification sheet template
@@ -61,6 +63,7 @@ streamlit run app.py
 ### 3. Simplified BOM (Excel)
 - Your standardized material vocabulary
 - Format: "Part: Material Name" or just material names
+- All sheets are read; `CATEGORY` columns are ignored
 
 ## 🔧 How It Works
 
@@ -218,6 +221,13 @@ Set logging level for detailed output:
 ```python
 import logging
 logging.basicConfig(level=logging.DEBUG)
+```
+
+### Tests
+Offline round-trip checks (synthetic log → workbook → reload, no API calls):
+```bash
+pip3 install pytest
+python3 -m pytest tests
 ```
 
 ## 🤝 Contributing

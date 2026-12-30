@@ -6,6 +6,7 @@ deterministic fallback path.
 """
 import json
 import os
+import random
 import subprocess
 import sys
 from datetime import datetime
@@ -19,7 +20,7 @@ from openpyxl import Workbook, load_workbook
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from ai_spec_processor import AISpecProcessor  # noqa: E402
+from ai_spec_processor import CATEGORY_KEYS, AISpecProcessor, cell_text  # noqa: E402
 
 HEADERS = ['Sample Name', 'Season', 'Gender', 'Sample Order No.', 'Customer',
            'Factory ref #', 'Upper', 'Lining', 'Sole (ref # only)']
@@ -216,9 +217,9 @@ def test_formula_like_and_control_text_is_stored_as_text():
     ws = only(sample(name='=1+1', upper='=HYPERLINK("x") suede', factory='#N/A ref'))
     assert ws['G3'].value == '=1+1' and ws['G3'].data_type == 's'
     assert ws['H6'].data_type == 's'
-    # _x000B_ is how a worksheet carries a vertical tab.
-    ws = only(sample(upper='Brown\x0b Suede'.replace('\x0b', '_x000B_')))
-    assert 'Suede' in ws['H6'].value
+    # _x000B_ and _x000D_ are how a worksheet carries a vertical tab and a carriage return.
+    ws = only(sample(upper='Upper: Brown_x000B_ Suede_x000D_\nTrim: lace_x000D_', sole=None))
+    assert (ws['H6'].value, ws['H8'].value) == ('Brown Suede', 'lace')
 
 
 def test_sole_and_header_variants():
@@ -283,6 +284,19 @@ def test_moved_template_rows_are_followed_and_mapping_does_not_leak():
     ('Suede, Felt', 'TPR, Cork', {'Upper': 'Suede', 'Outsole': 'TPR',
                                   'Other': 'Upper material: Felt; Sole material: Cork'}),
     ('Upper: PU', '', {'Upper': 'PU'}),
+    ('Upper material: Felt\nTrims: lace', 'Outsole material: TPR', {'Upper': 'Felt', 'Trim': 'lace', 'Outsole': 'TPR'}),
+    ('Lining/sock: Pile\nHardware (eyelet): brass', '',
+     {'Lining': 'Lining/sock: Pile', 'Hardware': 'Hardware (eyelet): brass'}),
+    ('- Upper: Felt\n2. Lining: Pile\n\u2022 Trim: lace', '', {'Upper': 'Felt', 'Lining': 'Pile', 'Trim': 'lace'}),
+    ('', 'Midsole 5mm: EVA\nOutsole: TPR', {'Midsole': 'Midsole 5mm: EVA', 'Outsole': 'TPR'}),
+    ('Vamp: Suede\nQuarter: Felt', 'Unit: TX-9\nColor: Black',
+     {'Upper': 'Vamp: Suede; Quarter: Felt', 'Outsole': 'Unit: TX-9; Color: Black'}),
+    ('Vamp: Suede\nLining: Pile', '', {'Upper': 'Vamp: Suede', 'Lining': 'Pile'}),
+    ('Upper: Suede  Lining: Pile / Trim: lace. Hardware: brass', '',
+     {'Upper': 'Suede', 'Lining': 'Pile', 'Trim': 'lace', 'Hardware': 'brass'}),
+    ('Brown Suede / Lining: Pile', '', {'Upper': 'Brown Suede', 'Lining': 'Pile'}),
+    ('Reg stitching: Main sole and upper: 360', '', {'Reg Stitching': 'Main sole and upper: 360'}),
+    ('Lining: Pile\nHeel tab:\nBlack TPU', '', {'Lining': 'Pile', 'Other': 'Heel tab: Black TPU'}),
     ('', '', {}),
 ])
 def test_fallback_parser_keeps_everything(upper, sole, expected):
@@ -293,7 +307,7 @@ def test_fallback_parser_keeps_everything(upper, sole, expected):
     ({'Lining': 'Tan felt', 'Sock (topcover)': 'Tan felt', 'Other': 'Tan felt'},
      {'Lining': 'Tan felt', 'Sock (topcover)': 'Tan felt'}),
     ({'Upper': 'Suede with moc stitch'}, {'Upper': 'Suede with moc stitch'}),
-    ({'Upper': 'Suede, please match swatch, 3mm'}, {'Upper': 'Suede', 'Notes': 'please match swatch, 3mm'}),
+    ({'Upper': 'Suede, please match swatch, 3mm'}, {'Upper': 'Suede', 'Notes': 'Upper: please match swatch, 3mm'}),
     ({'Other': 'Please advise width'}, {'Notes': 'Please advise width'}),
     ({'Other': 'Ball stitching: ecru; Tag: kraft'},
      {'Detail Stitching': 'Ball stitching: ecru', 'Other': 'Tag: kraft'}),
@@ -321,6 +335,24 @@ def test_post_processing_moves_but_never_drops(parsed, expected):
     ('W9001 suede / W211 felt', ['W9001 suede', 'W211 felt'], None, 'no_match'),
     # A generic BOM entry must not swallow a specific description.
     ('recycled faux fur long pile', ['faux fur'], None, 'no_match'),
+    # Codes do not excuse other lost words, and cross-references are not codes.
+    ('MB2 color whiskey', ['MB2 color caribou'], None, 'no_match'),
+    ('HB9 tan faux fur with foam backing', ['HB9 tan faux fur'], None, 'no_match'),
+    ('W9001 grey suede', ['Logo label grey (grey to match W9001)'], None, 'no_match'),
+    ('EVA9022', ['BF-90001 ornament, use on ref EVA9022'], None, 'no_match'),
+    # The BOM entry must not contradict or add to what the vendor stated.
+    ('Brown suede', ['Brown faux suede'], None, 'no_match'),
+    ('Brown suede', ['Dark brown suede'], None, 'no_match'),
+    ('White leather', ['Off-white leather'], None, 'no_match'),
+    ('Unlined brown cow suede', ['Lined brown cow suede'], None, 'no_match'),
+    ('Black leather', ['Black pleather'], None, 'no_match'),
+    ('Tan', ['Tan Felt'], None, 'no_match'),
+    # Number formats.
+    ('.5 mm grey felt', ['5 mm grey felt', '0.5 mm grey felt'], '0.5 mm grey felt', 'fuzzy'),
+    ('100% wool felt', ['100 % wool felt'], '100 % wool felt', 'fuzzy'),
+    ('1.50 mm brown suede', ['1.5 mm brown suede'], '1.5 mm brown suede', 'fuzzy'),
+    ('Brown suede 1.2-1.4 mm', ['Brown suede, 1.2 mm - 1.4 mm'], 'Brown suede, 1.2 mm - 1.4 mm', 'fuzzy'),
+    ('Black TPR sheet 4mm', ['Black TPR sheet, 4 mm', 'Black TPR Sheet 4 mm'], 'Black TPR sheet, 4 mm', 'fuzzy'),
     # Matches that worked before, or were documented.
     ('Brown Suede', ['W9001 Brown Cow Suede'], 'W9001 Brown Cow Suede', 'fuzzy'),
     ('Tan Microfibre', ['Tan Microfiber'], 'Tan Microfiber', 'fuzzy'),
@@ -390,3 +422,97 @@ def test_failed_sample_leaves_no_half_filled_sheet(monkeypatch):
     assert result.success and result.samples_processed == 1 and result.total_samples == 2
     assert load_workbook(BytesIO(result.output_file)).sheetnames == ['Alpha']
     assert any("'Bad'" in e for e in result.errors)
+
+
+# --- cases found in review -------------------------------------------------
+
+def test_lining_column_does_not_disturb_the_upper_column():
+    row = dict(upper='W9001 Suede, Rawhide lace', bom=['W9001 Brown Cow Suede'])
+    for lining, expected in ((None, None), ('Tan pile', 'Tan pile'),
+                             ('Shaft: Tan pile\nFoot: Shearling', 'Shaft: Tan pile; Foot: Shearling')):
+        ws = only(sample(upper=row['upper'], lining=lining), bom=row['bom'])
+        assert (ws['H6'].value, ws['H9'].value, ws['H19'].value) == (
+            'W9001 Brown Cow Suede', expected, 'Upper material: Rawhide lace')
+    ws = only(sample(upper='Upper: Suede\nLining: Tan pile', lining='Tan pile'))
+    assert ws['H9'].value == 'Tan pile'
+
+
+def test_requests_name_their_component():
+    ws = only(sample(upper='Upper: Felt\nLining: please advise'))
+    assert ws['B26'].value == 'SO-1; Lining: please advise'
+
+
+def test_validator_cannot_drop_or_shorten_values():
+    p = processor(replies=[{'Upper': 'Tan Suede'}])
+    draft = {'Upper': 'Tan Suede, 1.2mm', 'Lining': 'Tan Suede'}
+    assert p.validate_materials('', '', draft) == draft
+    p.client = StubClient({'Upper': 'Felt', 'Hardware': 'Brass ring'})
+    assert p.validate_materials('', '', {'Upper': 'Felt', 'Other': 'Ring: Brass ring'}) == {
+        'Upper': 'Felt', 'Hardware': 'Brass ring'}
+
+
+@pytest.mark.parametrize('upper,sole', [('Upper Material', 'Sole (Ref# only)'), ('Uppers', 'Outsole')])
+def test_near_miss_material_headers(upper, sole):
+    ws = only({'Sample Name': 'A', upper: 'Tan felt', sole: 'TPR'}, headers=['Sample Name', upper, sole])
+    assert (ws['H6'].value, ws['H14'].value) == ('Tan felt', 'TPR')
+
+
+def test_missing_material_column_is_reported():
+    result, _ = run({'Sample Name': 'A', 'Upper': 'Felt'}, headers=['Sample Name', 'Upper'])
+    assert any("'Sole'" in e for e in result.errors)
+
+
+def test_date_and_quantity_columns_are_not_identifiers():
+    headers = ['Sample Name', 'Sample Order Date', 'Sample Order Qty', 'Sample Order No.',
+               'Factory Ref Date', 'Factory Ref #', 'Upper', 'Sole']
+    row = dict(zip(headers, ['A', datetime(2026, 5, 1), 2, 'SO-1', datetime(2026, 5, 2), 'FR-1', 'Felt', 'TPR']))
+    ws = only(row, headers=headers)
+    assert (ws['B26'].value, ws['B5'].value) == ('SO-1', 'FR-1')
+    ws = only({**row, 'Sample Order No.': None}, headers=headers)
+    assert ws['B26'].value is None
+
+
+def test_cover_sheet_and_late_header():
+    rows = [['Title'], [], ['Season F26'], HEADERS, [sample().get(h) for h in HEADERS]]
+    result = processor().process_spec_sheets(make_book({'Cover': [['Dev log'], ['v2']], 'Log': rows}), make_template())
+    assert result.success and not result.errors
+    assert load_workbook(BytesIO(result.output_file)).sheetnames == ['Alpha']
+    result = processor().process_spec_sheets(make_book({'Cover': [['Dev log'], ['v2'], ['x']]}), make_template())
+    assert not result.success and 'Sample Name' in result.errors[0]
+
+
+def test_match_counters_and_whole_number_floats():
+    result, wb = run(sample(order=12345.0, upper='Upper: Tan Felt\nTrim: Tan Microfibre\nHardware: ring', sole=None),
+                     bom=['Tan Felt', 'Tan Microfiber'])
+    assert result.matches_by_method == {'exact_matches': 1, 'fuzzy_matches': 1, 'ai_matches': 0, 'no_matches': 1}
+    assert cell_text(12345.0) == wb.worksheets[0]['B26'].value == '12345'
+
+
+def test_matching_upper_is_substituted_literally():
+    ws = only(sample(upper='Upper: Felt \\1\\d\nLining: matching upper'))
+    assert ws['H9'].value == 'Felt \\1\\d'
+
+
+def test_all_samples_failing_is_a_failure(monkeypatch):
+    p = processor()
+    def boom(*a, **k):
+        raise ValueError('synthetic failure')
+    monkeypatch.setattr(p, 'parse_vendor_materials', boom)
+    result = p.process_spec_sheets(make_log(sample()), make_template())
+    assert not result.success and result.output_file is None and "'Alpha'" in result.errors[0]
+
+
+def test_generated_labelled_cells_lose_nothing():
+    labels = ['Upper', 'Lining', 'Trim', 'Hardware', 'Midsole', 'Outsole', 'Swing tag', 'Heel tab', 'Sock label']
+    for seed in range(200):
+        rng = random.Random(seed)
+        picked = rng.sample(labels, rng.randint(1, len(labels)))
+        words = {label: f'mat{i}x{seed}' for i, label in enumerate(picked)}
+        cell = '\n'.join(f'{label}: {word}, {i + 1}mm' for i, (label, word) in enumerate(words.items()))
+        parsed = processor()._regex_parse_materials(cell, '')
+        for i, (label, word) in enumerate(words.items()):
+            holders = [k for k, v in parsed.items() if f'{word}, {i + 1}mm' in v]
+            fallback = 'Other' if any(w in CATEGORY_KEYS for w in picked) else 'Upper'
+            assert holders == [label if label in CATEGORY_KEYS else
+                               'Sock Label' if label == 'Sock label' else
+                               'Other' if 'Sock label' in picked else fallback], (cell, parsed)
