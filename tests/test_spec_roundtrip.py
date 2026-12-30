@@ -617,3 +617,25 @@ def test_completeness_check_never_fires_on_the_offline_parser():
         p = processor()
         parsed = p._post_process_materials(p._regex_parse_materials(*texts))
         assert p._restore_missing(parsed, *texts) == (parsed, []), texts
+
+
+@pytest.mark.parametrize('upper,reply,restored', [
+    # Changed codes and sizes are not spelling variants.
+    ('Upper: W1063 Brown Suede', {'Upper': 'W1036 Brown Suede'}, ['Upper: W1063 Brown Suede']),
+    ('Upper: W1063 Brown Suede', {'Upper': 'W106 Brown Suede'}, ['Upper: W1063 Brown Suede']),
+    ('Midsole: 10mm EVA', {'Midsole': '1mm EVA'}, ['Midsole: 10mm EVA']),
+    # The lost words also occur in another component.
+    ('Upper: Black Suede\nLining: Black Pile', {'Upper': 'Black Suede', 'Lining': 'Pile'}, ['Lining: Black Pile']),
+    ('Upper: Tan Suede\nCollar: Black Leather\nHeel tab: Tan Leather',
+     {'Upper': 'Tan Suede', 'Trim': 'Collar: Black Leather'}, ['Heel tab: Tan Leather']),
+    # Complete replies, reworded or merged.
+    ('Upper: Tan Suede w/ whipstitch', {'Upper': 'Tan Suede with whipstitch'}, []),
+    ('Outsole: Anti-slip TPR', {'Outsole': 'Antislip TPR'}, []),
+    ('Outsole: Antislip TPR', {'Outsole': 'Anti-slip TPR'}, []),
+    ('Insole: 1/4" foam', {'Insole': '1/4 inch foam'}, []),
+    ('Please advise on toe shape', {'Notes': 'Advise toe shape'}, []),
+    ('Upper: Tan Suede\nTrim: Tan binding', {'Upper': 'Tan Suede with Tan binding'}, []),
+    ('Upper: Felt\nHardware: N/A\nTrim: none', {'Upper': 'Felt'}, []),
+])
+def test_completeness_check_precision(upper, reply, restored):
+    assert processor()._restore_missing(reply, upper, '')[1] == restored

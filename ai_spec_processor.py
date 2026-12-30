@@ -51,6 +51,9 @@ COLOR_WORDS = set("""black white brown tan beige cream ivory natural grey navy b
 green olive yellow orange cognac camel chestnut chocolate taupe sand gold silver brass copper bronze
 nickel gunmetal rust charcoal ecru khaki turquoise teal light dark""".split())
 FINISH_WORDS = {'light', 'dark', 'gold', 'silver', 'brass', 'copper', 'bronze', 'nickel', 'gunmetal'}
+# Politeness and joining words a request may lose when it is reworded
+REQUEST_WORDS = {'please', 'on', 'to', 'for'}
+BLANK_MARKERS = {'n/a', 'na', 'none', 'nil', '-', '--'}
 FILLER_WORDS = {'a', 'and', 'the', 'of', 'in', 'with', 'color', 'material'}
 # Words that change what a material is; a match may not introduce them
 CONTRARY_WORDS = {'faux', 'fake', 'synthetic', 'vegan', 'imitation', 'off', 'non', 'unlined',
@@ -132,15 +135,26 @@ def join_text(*parts: str) -> str:
     return '; '.join(p for p in parts if p)
 
 
-def material_tokens(text: str) -> set:
-    """Lower-case tokens, keeping decimals whole and units attached ('5 mm' == '5mm' == '5.0mm')."""
+def material_words(text: str) -> List[str]:
+    """Lower-case tokens in order, keeping decimals whole and units attached ('5 mm' == '5mm' == '5.0mm')."""
     text = text.lower().replace('colour', 'color').replace('gray', 'grey')
+    text = re.sub(r'\bw/', 'with ', text)
+    text = re.sub(r'(\d)\s*(?:["\u201d]|(?:inches|inch|in)\b)', r'\1inch ', text)
     text = re.sub(r'(?<![\d.])\.(?=\d)', '0.', text)
     text = re.sub(r'\d+\.\d+', lambda m: m.group().rstrip('0').rstrip('.'), text)
     text = re.sub(rf'(\d)\s*({UNITS}|%)', r'\1\2', text)
     # "1.2-1.4mm" gives its unit to both ends
     text = re.sub(rf'(?<![\w.])(\d+(?:\.\d+)?)\s*-\s*(?=\d+(?:\.\d+)?({UNITS}))', r'\1\2 ', text)
-    return set(re.findall(r"\d+(?:\.\d+)?[a-z%]*|[a-z0-9']+", text))
+    return re.findall(r"\d+(?:\.\d+)?[a-z%]*|[a-z0-9']+", text)
+
+
+def material_tokens(text: str) -> set:
+    return set(material_words(text))
+
+
+def joined_compounds(text: str) -> set:
+    """"anti-slip" as "antislip", for comparing the two spellings"""
+    return {a + b for a, b in re.findall(r'\b([a-z]+)-([a-z]+)\b', text.lower())}
 
 
 def loses_detail(raw: str, candidate: str) -> bool:
@@ -150,8 +164,10 @@ def loses_detail(raw: str, candidate: str) -> bool:
 
 
 def same_word(a: str, b: str) -> bool:
-    """True for spelling variants of a word: one letter missing or letters swapped (fiber/fibre)."""
-    if a[0] != b[0]:
+    """True for spelling variants of a word: one letter missing or letters swapped (fiber/fibre).
+    
+    Codes and sizes have no spelling variants."""
+    if a[0] != b[0] or re.search(r'\d', a + b):
         return False
     short, long = sorted((a, b), key=len)
     if len(long) - len(short) == 1:
@@ -822,20 +838,28 @@ INITIAL JSON:
                     category = known[0] if known and not known[1] else None
                     if category == 'Upper' and default == 'Lining':
                         category = None  # the upper part of the lining
-                pieces += [(category, label, p.strip()) for p in re.split(r'[;,](?!\d)', value) if p.strip()]
+                pieces += [(category, label, p.strip()) for p in re.split(r'[;,](?!\d)', value)
+                           if p.strip() and p.strip().lower() not in BLANK_MARKERS]
         
         pieces = list(dict.fromkeys(pieces))  # a repeated line needs to survive only once
         
-        before = Counter(t for _, _, piece in pieces for t in material_tokens(piece))
-        after = Counter(t for k, v in parsed.items() for part in re.split(r'[;,](?!\d)', v)
-                        for t in material_tokens(part))
-        present = set(after) | {t for k in parsed for t in material_tokens(k)}
+        before = Counter(t for _, _, piece in pieces for t in material_words(piece))
+        after = Counter(t for v in parsed.values() for t in material_words(v))
+        parts = [material_tokens(part) for v in parsed.values() for part in v.split('; ')]
+        present = set(after).union(*(material_tokens(k) | joined_compounds(v) for k, v in parsed.items()))
         restored = []
         for category, label, piece in pieces:
-            tokens = material_tokens(piece) - FILLER_WORDS
-            absent = any(not any(same_word(t, p) for p in present) for t in tokens - present)
+            tokens = material_tokens(piece) - FILLER_WORDS - REQUEST_WORDS
+            compounds = {w for a, b in re.findall(r'\b([a-z]+)-([a-z]+)\b', piece.lower())
+                         if a + b in present for w in (a, b)}
+            absent = any(not any(same_word(t, p) for p in present) for t in tokens - present - compounds)
             # Words kept for one component can hide the loss of another that shares them
-            hidden = category and category not in parsed and any(after[t] < before[t] for t in tokens)
+            fewer = {t for t in tokens if after[t] < before[t]}
+            if category and category not in parsed:
+                hidden = bool(fewer)
+            else:
+                intact = tokens <= material_tokens(parsed[category]) if category else any(tokens <= p for p in parts)
+                hidden = not intact and any(t in COLOR_WORDS or re.search(r'\d', t) for t in fewer)
             if not (absent or hidden):
                 continue
             restored.append(f"{label}: {piece}")
@@ -963,8 +987,8 @@ JSON:\n{json.dumps(parsed_dict, ensure_ascii=False)}"""
                     parsed_materials, restored = self._restore_missing(parsed_materials, upper_text, sole_text,
                                                                        lining_text)
                     if restored:
-                        errors.append(f"Sample '{tab_name}': the model left out {'; '.join(restored)}. "
-                                      "It was added back; please check where it belongs")
+                        errors.append(f"Sample '{tab_name}': the model left out or changed {'; '.join(restored)}. "
+                                      "The original text was added back; please check it")
                     logger.info(f"Parsed materials for {tab_name}: {parsed_materials}")
                     
                     # --- Infer Color ---
