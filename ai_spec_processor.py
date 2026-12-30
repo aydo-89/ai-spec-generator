@@ -12,10 +12,91 @@ import logging
 from io import BytesIO
 from fuzzywuzzy import fuzz
 import openpyxl.utils
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE, MergedCell
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+# Category label used in parsed dictionaries -> template_mapping key
+CATEGORY_KEYS = {
+    'Upper': 'upper', 'Trim': 'trim', 'Lining': 'lining', 'Sock (topcover)': 'sock_topcover',
+    'Sock Label': 'sock_label', 'Insole': 'insole', 'Midsole': 'midsole', 'Outsole': 'outsole',
+    'Outsole Treatment': 'outsole_treatment', 'Detail Stitching': 'detail_stitching',
+    'Reg Stitching': 'reg_stitching', 'Hardware': 'hardware', 'Other': 'other', 'Notes': 'notes',
+}
+
+# Vendor label -> (category, keep the vendor label in the value)
+LABEL_ALIASES = {
+    **{label.lower(): (label, False) for label in CATEGORY_KEYS},
+    'sole': ('Outsole', False), 'note': ('Notes', False),
+    'sock': ('Sock (topcover)', False), 'sock topcover': ('Sock (topcover)', False),
+    'sock material': ('Sock (topcover)', False), 'topcover': ('Sock (topcover)', False),
+    'upper lining': ('Lining', False), 'midsole/footbed foam': ('Midsole', False),
+    'sock stamp': ('Sock Label', False), 'sock print': ('Sock Label', False),
+    'regular stitching': ('Reg Stitching', False), 'assembly stitching': ('Reg Stitching', False),
+    'small stitching': ('Reg Stitching', True), 'ball stitching': ('Detail Stitching', True),
+    'ornament': ('Hardware', True), 'hardware/ornament': ('Hardware', False),
+    'binding': ('Trim', True), 'laces': ('Trim', True), 'elastic': ('Trim', True),
+}
+
+# Labels describing the item above them rather than starting a new one
+QUALIFIER_LABELS = {'color', 'colour', 'microfiber color', 'microfiber colour'}
+
+COLOR_WORDS = set("""black white brown tan beige cream ivory natural grey navy blue red burgundy pink purple
+green olive yellow orange cognac camel chestnut chocolate taupe sand gold silver brass copper bronze
+nickel gunmetal rust charcoal ecru khaki turquoise teal light dark""".split())
+FINISH_WORDS = {'light', 'dark', 'gold', 'silver', 'brass', 'copper', 'bronze', 'nickel', 'gunmetal'}
+FILLER_WORDS = {'a', 'and', 'the', 'of', 'in', 'with', 'color', 'material'}
+
+CODE_RE = re.compile(r'\b([A-Z]+-?\d+(?:-\d+)?)\b', re.IGNORECASE)
+NOTE_RE = re.compile(r'\b(advise|measure|please|ensure|inform|confirm|provide)\b', re.IGNORECASE)
+PLACEHOLDER_RE = re.compile(r'^\s*\(?\s*fill\b', re.IGNORECASE)
+LABEL = r"[A-Za-z][A-Za-z /()&.']{0,40}?"
+
+
+def cell_text(value) -> str:
+    """Text of a spreadsheet value; blank cells become '' and whole numbers lose no digits or gain '.0'."""
+    if value is None or (not isinstance(value, str) and pd.isna(value)):
+        return ''
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if hasattr(value, 'strftime') and hasattr(value, 'hour') and hasattr(value, 'year'):
+        return value.strftime('%Y-%m-%d' if (value.hour, value.minute, value.second) == (0, 0, 0)
+                              else '%Y-%m-%d %H:%M:%S')
+    return ILLEGAL_CHARACTERS_RE.sub(' ', str(value)).strip()
+
+
+def normalize_label(label) -> str:
+    text = re.sub(r'\s+', ' ', cell_text(label).replace('_', ' ')).strip(' :').lower()
+    text = re.sub(r'\s*/\s*', '/', text)
+    return text if text in LABEL_ALIASES else text.replace('(', '').replace(')', '')
+
+
+def join_text(*parts: str) -> str:
+    return '; '.join(p for p in parts if p)
+
+
+def material_tokens(text: str) -> set:
+    """Lower-case tokens, keeping decimals whole and units attached ('5 mm' == '5mm' == '5.0mm')."""
+    text = text.lower().replace('colour', 'color').replace('gray', 'grey')
+    text = re.sub(r'(\d+)\.0+(?!\d)', r'\1', text)
+    text = re.sub(r'(\d)\s*(mm|cm|oz|inch|in|g|gsm)\b', r'\1\2', text)
+    return set(re.findall(r"\d+(?:\.\d+)?[a-z%]*|[a-z0-9']+", text))
+
+
+def loses_detail(raw: str, candidate: str) -> bool:
+    """True if a code, number, unit or color in raw is absent from candidate."""
+    missing = material_tokens(raw) - material_tokens(candidate)
+    return any(t in COLOR_WORDS or re.search(r'\d', t) for t in missing)
+
+
+def loses_words(raw: str, candidate: str) -> bool:
+    """True if a word in raw has no counterpart (allowing typos) in candidate."""
+    have = material_tokens(candidate)
+    return any(all(fuzz.ratio(t, c) < 80 for c in have)
+               for t in material_tokens(raw) - have - FILLER_WORDS)
+
 
 @dataclass
 class MaterialMatch:
@@ -41,10 +122,10 @@ class AISpecProcessor:
         self.ai_cache = {}  # Cache AI results to avoid repeated API calls
         self.materials = []
         self.exact_lookup = {}
-        self.material_codes = {}  # Maps codes to full descriptions
+        self.material_codes = {}  # Maps lower-case codes to the materials that carry them
         
         # Template field mappings based on analysis
-        self.template_mapping = {
+        self.default_template_mapping = {
             'season_gender': ('B', 1),
             'sample_name': ('G', 3),
             'color_name': ('L', 3),
@@ -65,35 +146,44 @@ class AISpecProcessor:
             'other': ('H', 19),
             'notes': ('B', 27)  # default, may be overwritten by _refresh_template_mapping
         }
+        self.template_mapping = dict(self.default_template_mapping)
         
     def load_bom(self, bom_file: BytesIO) -> bool:
         """Load and process the BOM file with proper material extraction"""
         try:
             logger.info("Loading BOM file...")
-            raw_bom = pd.read_excel(bom_file)
-            logger.info(f"BOM shape: {raw_bom.shape}")
-            logger.info(f"BOM columns: {list(raw_bom.columns)}")
+            sheets = pd.read_excel(bom_file, sheet_name=None, header=None, dtype=object, keep_default_na=False)
             
-            materials = []
+            materials = {}  # normalized text -> material, in workbook order
+            for name, raw_bom in sheets.items():
+                logger.info(f"BOM sheet '{name}' shape: {raw_bom.shape}")
+                rows = raw_bom.values.tolist()
+                # A CATEGORY / SPEC REF header row is optional; category names are not materials
+                header = [cell_text(v).lower() for v in rows[0]] if rows else []
+                has_header = 'spec ref' in header
+                skip_cols = {i for i, h in enumerate(header) if has_header and h == 'category'}
+                for row in rows[1:] if has_header else rows:
+                    for i, value in enumerate(row):
+                        if i in skip_cols or not isinstance(value, str):
+                            continue
+                        material = cell_text(value)
+                        # "Part: Material" entries name the part, not the material
+                        part, sep, rest = material.partition(':')
+                        if sep and rest.strip() and normalize_label(part) in LABEL_ALIASES:
+                            material = rest.strip()
+                        if len(material) > 2:
+                            materials.setdefault(' '.join(material.lower().split()), material)
+            
+            # Codes (patterns like W1063, MBA2, VP-052) can cover several materials
             material_codes = {}
+            for material in materials.values():
+                for code in dict.fromkeys(c.lower() for c in CODE_RE.findall(material)):
+                    material_codes.setdefault(code, []).append(material)
             
-            # Extract all non-null string values from BOM
-            for idx, row in raw_bom.iterrows():
-                for col_val in row:
-                    if pd.notna(col_val) and isinstance(col_val, str) and len(col_val.strip()) > 2:
-                        material = col_val.strip()
-                        materials.append(material)
-                        
-                        # Extract material codes (patterns like W1063, MBA2, VP-052, etc.)
-                        code_matches = re.findall(r'\b([A-Z]+\d+(?:-\d+)?)\b', material)
-                        for code in code_matches:
-                            material_codes[code] = material
-                            material_codes[code.lower()] = material
-            
-            # Clean and deduplicate
-            self.materials = list(set(materials))
-            self.exact_lookup = {m.lower(): m for m in self.materials}
+            self.materials = list(materials.values())
+            self.exact_lookup = materials
             self.material_codes = material_codes
+            self.ai_cache = {}  # Cached matches refer to the previous BOM
             
             logger.info(f"Loaded {len(self.materials)} materials from BOM")
             logger.info(f"Extracted {len(self.material_codes)} material codes")
@@ -219,60 +309,56 @@ Return ONLY valid JSON with ALL information categorized:
         
         logger.info(f"Using fallback regex parsing for Upper: '{upper_text}', Sole: '{sole_text}'")
         
-        # Enhanced patterns for common formats
-        patterns = [
-            (r'upper[^:]*?:\s*([^,\n]+)', 'Upper'),
-            (r'lining[^:]*?:\s*([^,\n]+)', 'Lining'),
-            (r'sole[^:]*?:\s*([^,\n]+)', 'Outsole'),
-            (r'outsole[^:]*?:\s*([^,\n]+)', 'Outsole'),
-            (r'midsole[^:]*?:\s*([^,\n]+)', 'Midsole'),
-            (r'trim[^:]*?:\s*([^,\n]+)', 'Trim'),
-            (r'hardware[^:]*?:\s*([^,\n]+)', 'Hardware'),
-        ]
+        def add(category: str, value: str):
+            materials[category] = join_text(materials.get(category, ''), value)
         
-        combined_text = f"{upper_text} {sole_text}"
-        
-        for pattern, category in patterns:
-            matches = re.finditer(pattern, combined_text, re.IGNORECASE)
-            for match in matches:
-                material = match.group(1).strip()
-                if material and len(material) > 2:
-                    materials[category] = material
-                    logger.info(f"Regex matched {category}: {material}")
-                    break
-        
-        # If no patterns match, put raw materials in appropriate categories
-        if not materials:
-            logger.info("No regex patterns matched, using raw categorization")
-            if upper_text.strip():
-                # Try to parse comma-separated items in upper text
-                upper_parts = [part.strip() for part in upper_text.split(',') if part.strip()]
-                for i, part in enumerate(upper_parts):
-                    if i == 0:
-                        materials['Upper'] = part
-                    else:
-                        # Additional upper materials go to Other
-                        if 'Other' not in materials:
-                            materials['Other'] = f"Upper material: {part}"
-                        else:
-                            materials['Other'] += f"; Upper material: {part}"
-                logger.info(f"Raw Upper: {materials.get('Upper', '')}")
+        for text, default, source in ((upper_text, 'Upper', 'Upper'), (sole_text, 'Outsole', 'Sole')):
+            items = self._split_labels(text)
+            if all(label is None for label, _ in items):
+                # No labels: the first comma-separated part is the material, the rest go to Other
+                parts = [p.strip() for p in re.split(r',(?!\d)', text) if p.strip()]
+                for i, part in enumerate(parts):
+                    add(default if i == 0 else 'Other', part if i == 0 else f"{source} material: {part}")
+                continue
             
-            if sole_text.strip():
-                # Try to parse comma-separated items in sole text
-                sole_parts = [part.strip() for part in sole_text.split(',') if part.strip()]
-                for i, part in enumerate(sole_parts):
-                    if i == 0:
-                        materials['Outsole'] = part
-                    else:
-                        # Additional sole materials go to Other
-                        if 'Other' not in materials:
-                            materials['Other'] = f"Sole material: {part}"
-                        else:
-                            materials['Other'] += f"; Sole material: {part}"
-                logger.info(f"Raw Outsole: {materials.get('Outsole', '')}")
+            current = default
+            group_open = False  # a known label with no value heads the labels below it
+            for label, value in items:
+                name = normalize_label(label) if label else None
+                if name in LABEL_ALIASES:
+                    current, keep_label = LABEL_ALIASES[name]
+                    group_open = not value
+                    if value:
+                        add(current, f"{label}: {value}" if keep_label else value)
+                elif label is None:
+                    # Unlabelled lines continue the item above, except requests to the factory
+                    add('Notes' if NOTE_RE.match(value) else current, value)
+                elif value:
+                    if name not in QUALIFIER_LABELS and not group_open:
+                        current = 'Other'
+                    add(current, f"{label}: {value}")
         
         return materials
+    
+    @staticmethod
+    def _split_labels(text: str) -> List[Tuple[Optional[str], str]]:
+        """Split text into (label, value) pairs; label is None for unlabelled lines.
+        
+        Any "Label:" starts an item at the beginning of a line. Within a line only known
+        category labels do, so "Microfiber, Color: Brown" stays together."""
+        items = []
+        for line in re.split(r'[\r\n]+', text):
+            starts = []
+            for m in re.finditer(rf'(^|[,;]|\s-)\s*({LABEL})\s*:', line):
+                if not m.group(1) or normalize_label(m.group(2)) in LABEL_ALIASES:
+                    starts.append(m)
+            lead = line[:starts[0].start()] if starts else line
+            if lead.strip(' ,;'):
+                items.append((None, lead.strip(' ,;')))
+            for i, m in enumerate(starts):
+                end = starts[i + 1].start() if i + 1 < len(starts) else len(line)
+                items.append((m.group(2).strip(), line[m.end():end].strip(' ,;')))
+        return items
     
     def standardize_material(self, raw_material: str, model: str = "gpt-4.1-mini") -> MaterialMatch:
         """Enhanced material standardization with BOM cross-reference and 90% confidence threshold"""
@@ -282,54 +368,37 @@ Return ONLY valid JSON with ALL information categorized:
         clean_material = raw_material.strip()
         logger.info(f"Enhanced BOM matching for: '{clean_material}'")
         
-        # 1. Check for exact material code matches first
-        material_codes = re.findall(r'\b([A-Z]+\d+(?:-\d+)?)\b', clean_material)
-        for code in material_codes:
-            if code in self.material_codes:
-                logger.info(f"Found exact code match: {code} -> {self.material_codes[code]}")
-                return MaterialMatch(
-                    original=raw_material,
-                    standardized=self.material_codes[code],
-                    confidence=1.0,
-                    method='exact',
-                    reasoning=f"Exact code match for {code}"
-                )
-            elif code.lower() in self.material_codes:
-                logger.info(f"Found case-insensitive code match: {code} -> {self.material_codes[code.lower()]}")
-                return MaterialMatch(
-                    original=raw_material,
-                    standardized=self.material_codes[code.lower()],
-                    confidence=1.0,
-                    method='exact',
-                    reasoning=f"Exact code match for {code}"
-                )
-        
-        # 2. Try exact string match
-        material_lower = clean_material.lower()
-        if material_lower in self.exact_lookup:
-            logger.info(f"Found exact string match: {self.exact_lookup[material_lower]}")
+        # 1. Try exact string match
+        exact = self.exact_lookup.get(' '.join(clean_material.lower().split()))
+        if exact:
+            logger.info(f"Found exact string match: {exact}")
             return MaterialMatch(
                 original=raw_material,
-                standardized=self.exact_lookup[material_lower],
+                standardized=exact,
                 confidence=1.0,
                 method='exact',
                 reasoning="Exact string match"
             )
         
+        # 2. Try material codes. The entry must agree on every code, number and color.
+        codes = dict.fromkeys(c.lower() for c in CODE_RE.findall(clean_material))
+        coded = dict.fromkeys(m for c in codes for m in self.material_codes.get(c, []))
+        code_match, _ = self._best_candidate(clean_material, [m for m in coded if not loses_detail(clean_material, m)])
+        if code_match:
+            logger.info(f"Found code match: {code_match}")
+            return MaterialMatch(
+                original=raw_material,
+                standardized=code_match,
+                confidence=1.0,
+                method='exact',
+                reasoning="Exact code match"
+            )
+        
         # 3. Try high-confidence fuzzy matching (90%+)
-        best_match = None
-        best_ratio = 0
-        
-        for bom_material in self.materials:
-            ratio = fuzz.token_set_ratio(material_lower, bom_material.lower()) / 100.0
-            if ratio > best_ratio:
-                best_ratio = ratio
-                best_match = bom_material
-        
-        # Require at least one token overlap to prevent random matches like "camel berber"
-        token_overlap = bool(set(re.findall(r"[a-z0-9']+", material_lower)) & set(re.findall(r"[a-z0-9']+", best_match.lower()))) if best_match else False
-
-        if best_match and best_ratio >= 0.90 and token_overlap:
+        best_match, best_ratio = self._best_candidate(
+            clean_material,
+            [m for m in self.materials if not loses_detail(clean_material, m) and not loses_words(clean_material, m)])
+        if best_match and best_ratio >= 0.90:
             logger.info(f"Found high-confidence fuzzy match ({best_ratio:.2f}): {best_match}")
             return MaterialMatch(
                 original=raw_material,
@@ -355,6 +424,18 @@ Return ONLY valid JSON with ALL information categorized:
             reasoning="No confident match found in BOM"
         )
     
+    @staticmethod
+    def _best_candidate(material: str, candidates: List[str]) -> Tuple[Optional[str], float]:
+        """Best-scoring candidate, or (None, 0.0) when several tie and picking one would be a guess."""
+        def score(candidate):
+            return (fuzz.token_set_ratio(material.lower(), candidate.lower()),
+                    material_tokens(material) == material_tokens(candidate))
+        
+        ranked = sorted(((score(c), c) for c in candidates), key=lambda x: x[0], reverse=True)
+        if not ranked or (len(ranked) > 1 and ranked[0][0] == ranked[1][0]):
+            return None, 0.0
+        return ranked[0][1], ranked[0][0][0] / 100.0
+    
     def _ai_material_match(self, material: str, model: str = "gpt-4.1-mini") -> Optional[MaterialMatch]:
         """Use AI to find the best BOM material match for partial descriptions"""
         if material in self.ai_cache:
@@ -362,14 +443,16 @@ Return ONLY valid JSON with ALL information categorized:
         
         try:
             # Create prompt with BOM materials
-            bom_sample = self.materials[:50]  # Use more materials for better matching
+            # The 50 closest entries (sort is stable, so ties keep BOM order)
+            bom_sample = sorted(self.materials, reverse=True,
+                                key=lambda m: fuzz.token_set_ratio(material.lower(), m.lower()))[:50]
             bom_list = "\n".join([f"- {mat}" for mat in bom_sample])
             
             prompt = f"""You are a footwear material matching expert. Find the best match for this vendor material description from the BOM.
 
 VENDOR MATERIAL: "{material}"
 
-BOM MATERIALS (first 50):
+BOM MATERIALS (closest 50):
 {bom_list}
 
 MATCHING RULES:
@@ -402,13 +485,12 @@ Return ONLY valid JSON:
             result = json.loads(result_text)
             
             if result.get('best_match') and result.get('confidence', 0) >= 0.90:
-                # Verify token overlap to avoid unrelated matches
-                src_tokens = set(re.findall(r"[a-z0-9']+", material.lower()))
-                match_tokens = set(re.findall(r"[a-z0-9']+", result['best_match'].lower()))
-                if src_tokens & match_tokens:
+                # Accept only real BOM entries that share a token and keep codes, sizes and colors
+                best = self.exact_lookup.get(' '.join(str(result['best_match']).lower().split()))
+                if best and material_tokens(material) & material_tokens(best) and not loses_detail(material, best):
                     match = MaterialMatch(
                         original=material,
-                        standardized=result['best_match'],
+                        standardized=best,
                         confidence=result['confidence'],
                         method='ai',
                         reasoning=result.get('reasoning')
@@ -416,7 +498,7 @@ Return ONLY valid JSON:
                     self.ai_cache[material] = match
                     return match
                 else:
-                    logger.info(f"AI suggested match '{result['best_match']}' rejected due to no token overlap with '{material}'")
+                    logger.info(f"AI suggested match '{result['best_match']}' rejected for '{material}'")
             
         except Exception as e:
             logger.warning(f"AI BOM matching error for '{material}': {e}")
@@ -454,6 +536,11 @@ Return ONLY the color name (one or two words max):"""
             
         except Exception as e:
             logger.warning(f"Color inference error: {e}")
+            # Read the first color word, Upper first, before using the documented default
+            for text in [materials_dict.get('Upper', '')] + list(materials_dict.values()):
+                for word in re.findall(r'[a-z]+', text.lower().replace('gray', 'grey')):
+                    if word in COLOR_WORDS - FINISH_WORDS:
+                        return word.capitalize()
             return "Natural"
     
     def validate_materials(self, upper_text: str, sole_text: str, parsed_dict: Dict[str, str], model: str = "gpt-4.1-mini") -> Dict[str, str]:
@@ -493,38 +580,65 @@ INITIAL JSON:
             corrected = json.loads(result_text)
             # Fallback to initial dict if something went wrong
             if isinstance(corrected, dict):
-                return {k: v for k, v in corrected.items() if v and str(v).strip()}
+                corrected = self._canonical_materials(corrected)
+                # Restore any category the validator dropped without moving its text elsewhere
+                kept = set().union(*(material_tokens(v) for v in corrected.values()))
+                for k, v in self._canonical_materials(parsed_dict).items():
+                    if k not in corrected and material_tokens(re.sub(rf'^{LABEL}:', '', v)) - kept:
+                        corrected[k] = v
+                return corrected
         except Exception as e:
             logger.warning(f"Validation AI error: {e}")
         return parsed_dict
     
-    def _post_process_materials(self, parsed: Dict[str, str]) -> Dict[str, str]:
-        """Heuristic fixes after AI + validation parsing to catch stitching/notes issues"""
-        adjusted = parsed.copy()
-        # Move any 'stitch' phrases out of generic categories into stitching buckets
-        for key in list(adjusted.keys()):
-            val = adjusted[key]
-            low = val.lower()
-            # simple note detection
-            if re.search(r"\b(advise|measure|please|ensure|inform|confirm|provide)\b", low):
-                adjusted.setdefault('notes', '')
-                adjusted['notes'] += (('; ' if adjusted['notes'] else '') + val)
-                del adjusted[key]
+    @staticmethod
+    def _canonical_materials(parsed: Dict) -> Dict[str, str]:
+        """Use one spelling per category, text values only, and merge repeats instead of overwriting."""
+        result = {}
+        for key, value in parsed.items():
+            if isinstance(value, dict):
+                value = [f"{k}: {v}" for k, v in value.items() if cell_text(v)]
+            text = join_text(*map(cell_text, value)) if isinstance(value, (list, tuple)) else cell_text(value)
+            if not text:
                 continue
-            if 'stitch' in low:
-                # Decide detail vs reg
-                target_key = 'detail_stitching' if 'detail' in low or 'cross' in low or 'ball' in low else 'reg_stitching'
-                if target_key not in adjusted or not adjusted[target_key]:
-                    adjusted[target_key] = val
-                    del adjusted[key]
-        # remove duplicates across categories (except other/notes)
-        seen = set()
-        for k in list(adjusted.keys()):
-            v = adjusted[k]
-            if v in seen and k not in ('other', 'notes'):
-                del adjusted[k]
-            else:
-                seen.add(v)
+            label, _ = LABEL_ALIASES.get(normalize_label(key), (str(key), False))
+            result[label] = join_text(result.get(label, ''), text)
+        return result
+    
+    def _post_process_materials(self, parsed: Dict[str, str]) -> Dict[str, str]:
+        """Heuristic fixes after AI + validation parsing to catch stitching/notes issues.
+        
+        Text is moved between categories, never discarded."""
+        adjusted = {}
+        moved = []
+        for key, val in self._canonical_materials(parsed).items():
+            kept = []
+            for segment in re.split(r'\s*[;\n]\s*', val) if key != 'Notes' else [val]:
+                low = segment.lower()
+                note = NOTE_RE.search(segment) if key != 'Notes' else None
+                if note:
+                    # Keep the material ahead of a request: "Suede, please match swatch"
+                    split = segment.rfind(',', 0, note.start())
+                    if split > 0 and key != 'Other':
+                        kept.append(segment[:split].strip())
+                        moved.append(('Notes', segment[split + 1:].strip()))
+                        continue
+                    if key == 'Other' or note.start() == 0:
+                        moved.append(('Notes', segment))
+                        continue
+                if key == 'Other' and 'stitch' in low:
+                    detail = 'detail' in low or 'cross' in low or 'ball' in low
+                    moved.append(('Detail Stitching' if detail else 'Reg Stitching', segment))
+                    continue
+                kept.append(segment)
+            if join_text(*kept):
+                adjusted[key] = join_text(*kept)
+        for key, segment in moved:
+            adjusted[key] = join_text(adjusted.get(key, ''), segment)
+        # Other must not repeat a categorized value. Equal values in two real categories are
+        # legitimate (e.g. the same lining and sock material).
+        if adjusted.get('Other') in [v for k, v in adjusted.items() if k != 'Other']:
+            del adjusted['Other']
         return adjusted
     
     def _qa_review(self, original_text: str, parsed_dict: Dict[str, str], model: str = "gpt-4.1-mini") -> Dict[str, str]:
@@ -545,8 +659,8 @@ JSON:\n{json.dumps(parsed_dict, ensure_ascii=False)}"""
             missing = data.get('missing', []) if isinstance(data, dict) else []
             if missing:
                 other_val = parsed_dict.get('Other', '')
-                for m in missing:
-                    other_val += (('; ' if other_val else '') + m)
+                for m in missing if isinstance(missing, list) else [missing]:
+                    other_val = join_text(other_val, cell_text(m))
                 parsed_dict['Other'] = other_val
             return parsed_dict
         except Exception as e:
@@ -558,19 +672,12 @@ JSON:\n{json.dumps(parsed_dict, ensure_ascii=False)}"""
         try:
             logger.info("Starting enhanced spec sheet processing...")
             
-            # Load development log with correct header handling
-            dev = pd.read_excel(dev_log_file)
-            logger.info(f"Initial development log shape: {dev.shape}")
-            logger.info(f"Initial development log columns: {list(dev.columns)}")
-            
-            # The file analysis showed the actual data starts at row 1, not row 0.
-            # Use the first row as headers if standard headers aren't present.
-            if 'Sample Name' not in dev.columns:
-                dev.columns = dev.iloc[0]
-                dev = dev.drop(index=0).reset_index(drop=True)
-                logger.info(f"Used first row as headers. New columns: {list(dev.columns)}")
-            
-            logger.info(f"Loaded {len(dev)} samples from development log")
+            errors = []
+            columns, rows = self._load_sample_log(dev_log_file, errors)
+            logger.info(f"Loaded {len(rows)} samples from development log")
+            if not rows:
+                return ProcessingResult(success=False, samples_processed=0, total_samples=0, matches_by_method={},
+                                        errors=errors + ["No samples found in the development log"])
             
             # Load template
             wb_master = load_workbook(template_file)
@@ -581,49 +688,56 @@ JSON:\n{json.dumps(parsed_dict, ensure_ascii=False)}"""
             stats = {
                 'exact_matches': 0, 'fuzzy_matches': 0, 'ai_matches': 0, 'no_matches': 0
             }
-            errors = []
             processed_count = 0
             
-            for idx, row in dev.iterrows():
+            def is_factory_ref(c):
+                return 'factory' in c and 'ref' in c
+            
+            def is_sample_number(c):
+                return 'sample' in c and ('order' in c or 'number' in c)
+            
+            for idx, row in enumerate(rows):
+                def field(*wanted) -> str:
+                    """First non-blank value among the given column names or tests, in order"""
+                    for want in wanted:
+                        for col, value in zip(columns, row):
+                            if value and (want(col) if callable(want) else col == want):
+                                return value
+                    return ''
+                
+                sheet = None
+                sample_name = field('sample name')
+                tab_name = sample_name or f'Sample_{idx + 1}'
                 try:
-                    sample_name = str(row.get('Sample Name', f'Sample_{idx}'))
-                    logger.info(f"Processing sample: {sample_name}")
+                    logger.info(f"Processing sample: {tab_name}")
                     
                     sheet = wb_master.copy_worksheet(base_sheet)
-                    clean_name = re.sub(r'[\\/*?[\]:]+', '_', sample_name)
-                    sheet.title = (clean_name[:28] + '...') if len(clean_name) > 31 else clean_name
+                    sheet.title = self._unique_tab_name(tab_name, [n for n in wb_master.sheetnames if n != sheet.title])
+                    
+                    # Placeholder instructions must not survive as values when a field is blank
+                    for cells in sheet.iter_rows():
+                        for cell in cells:
+                            if isinstance(cell.value, str) and PLACEHOLDER_RE.match(cell.value):
+                                cell.value = None
+                    written = set()
                     
                     # --- Fill Metadata ---
-                    sheet['G3'] = sample_name
-                    season = str(row.get('Season', ''))
-                    gender = str(row.get('Gender', ''))
-                    sheet['B1'] = f"{season}, {gender}".strip(', ')
-                    
-                    # Improved factory reference retrieval (case-insensitive, flexible column names)
-                    factory_ref_columns = [c for c in dev.columns if 'factory' in str(c).lower() and 'ref' in str(c).lower()]
-                    factory_ref_val = ''
-                    for fr_col in factory_ref_columns:
-                        val = str(row.get(fr_col, ''))
-                        if val and 'nan' not in val.lower():
-                            factory_ref_val = val
-                            break
-                    if factory_ref_val:
-                        sheet['B5'] = factory_ref_val
-                    
-                    # Sample number (flexible lookup)
-                    sample_no_cols = [c for c in dev.columns if 'sample' in str(c).lower() and ('order' in str(c).lower() or 'number' in str(c).lower())]
-                    sample_no_val = ''
-                    for sn_col in sample_no_cols:
-                        val = str(row.get(sn_col, ''))
-                        if val and 'nan' not in val.lower():
-                            sample_no_val = val
-                            break
-                    if sample_no_val:
-                        sheet['B26'] = sample_no_val
+                    self._write_field(sheet, 'sample_name', sample_name, written)
+                    self._write_field(sheet, 'season_gender',
+                                      ', '.join(v for v in (field('season'), field('gender')) if v), written)
+                    self._write_field(sheet, 'factory_ref', field(is_factory_ref), written)
+                    self._write_field(sheet, 'sample_number', field(is_sample_number), written)
                         
                     # --- Comprehensive Material Parsing ---
-                    upper_text = str(row.get('Upper', ''))
-                    sole_text = str(row.get('Sole (ref # only)', '') or str(row.get('Sole', '')))
+                    upper_text = field('upper')
+                    sole_text = field('sole ref # only', 'sole')
+                    lining_text = field('lining')
+                    if lining_text:
+                        # Some logs keep the lining in its own column
+                        first_label = self._split_labels(lining_text)[:1]
+                        labelled = first_label and normalize_label(first_label[0][0]) in LABEL_ALIASES
+                        lining_text = lining_text if labelled else f"Lining: {lining_text}"
+                        upper_text = f"{upper_text}\n{lining_text}".strip()
                     
                     parsed_materials = self.parse_vendor_materials(upper_text, sole_text, model=model)
                     # NEW – run validation pass to ensure nothing omitted
@@ -632,11 +746,11 @@ JSON:\n{json.dumps(parsed_dict, ensure_ascii=False)}"""
                     parsed_materials = self._post_process_materials(parsed_materials)
                     # QA completeness review
                     parsed_materials = self._qa_review(f"Upper: {upper_text}\nSole: {sole_text}", parsed_materials, model=model)
-                    logger.info(f"Parsed materials for {sample_name}: {parsed_materials}")
+                    logger.info(f"Parsed materials for {tab_name}: {parsed_materials}")
                     
                     # --- Infer Color ---
                     color_name = self.infer_color_name(parsed_materials, model=model)
-                    sheet['L3'] = color_name
+                    self._write_field(sheet, 'color_name', color_name, written)
                     
                     # --- Process Materials (Upper First) ---
                     processed_materials = {}
@@ -658,14 +772,13 @@ JSON:\n{json.dumps(parsed_dict, ensure_ascii=False)}"""
                     
                     # Process remaining materials
                     for category, raw_material in parsed_materials.items():
-                        # Normalize category names to match template_mapping keys
-                        category_key = category.lower().replace(' ', '_').replace('(', '').replace(')', '')
+                        category_key = CATEGORY_KEYS.get(category, category)
                         if category_key == 'upper':
                             continue
 
                         # Handle "matching upper" substitutions
                         if 'matching upper' in raw_material.lower() and upper_material_standardized:
-                            final_material = re.sub('matching upper', upper_material_standardized, raw_material, flags=re.IGNORECASE)
+                            final_material = re.sub('matching upper', lambda _: upper_material_standardized, raw_material, flags=re.IGNORECASE)
                             logger.info(f"Substituted 'matching upper' in {category}: {final_material}")
                         else:
                             match_result = self.standardize_material(raw_material, model=model)
@@ -676,36 +789,26 @@ JSON:\n{json.dumps(parsed_dict, ensure_ascii=False)}"""
 
                     # --- Fill Spec Sheet ---
                     for category_key, material_value in processed_materials.items():
-                        try:
-                            if category_key in self.template_mapping:
-                                col, row_num = self.template_mapping[category_key]
-                                sheet[f'{col}{row_num}'] = material_value
-                                logger.info(f"Filled {col}{row_num} ({category_key}) with: {material_value}")
-                            else:
-                                # Put uncategorized items in "Other"
-                                other_col, other_row = self.template_mapping['other']
-                                current_other = sheet[f'{other_col}{other_row}'].value or ""
-                                new_other_entry = f"{category_key}: {material_value}"
-                                sheet[f'{other_col}{other_row}'] = f"{current_other}; {new_other_entry}" if current_other else new_other_entry
-                                logger.info(f"Appended to Other: {new_other_entry}")
-                        except Exception as e:
-                            logger.warning(f"Error filling spec sheet for {category_key}: {e}")
-                            # Try to put in Other as fallback
-                            try:
-                                other_col, other_row = self.template_mapping['other']
-                                current_other = sheet[f'{other_col}{other_row}'].value or ""
-                                new_other_entry = f"{category_key}: {material_value}"
-                                sheet[f'{other_col}{other_row}'] = f"{current_other}; {new_other_entry}" if current_other else new_other_entry
-                                logger.info(f"Fallback - Appended to Other: {new_other_entry}")
-                            except Exception as e2:
-                                logger.error(f"Failed to add to Other category: {e2}")
+                        if category_key in self.template_mapping:
+                            self._write_field(sheet, category_key, material_value, written)
+                        else:
+                            # Put uncategorized items in "Other"
+                            self._write_field(sheet, 'other', f"{category_key}: {material_value}", written)
 
+                    if not sample_name:
+                        errors.append(f"Sample {idx + 1} has no sample name; its tab is '{sheet.title}'")
                     processed_count += 1
                     
                 except Exception as e:
-                    error_msg = f"Error processing sample '{sample_name}': {str(e)}"
+                    if sheet is not None:
+                        wb_master.remove(sheet)  # never export a half-filled spec
+                    error_msg = f"Error processing sample '{tab_name}': {str(e)}"
                     errors.append(error_msg)
                     logger.error(error_msg, exc_info=True)
+            
+            if not processed_count:
+                return ProcessingResult(success=False, samples_processed=0, total_samples=len(rows),
+                                        matches_by_method=stats, errors=errors)
             
             # Remove original template sheet
             if base_sheet.title in wb_master.sheetnames:
@@ -719,7 +822,7 @@ JSON:\n{json.dumps(parsed_dict, ensure_ascii=False)}"""
             return ProcessingResult(
                 success=True,
                 samples_processed=processed_count,
-                total_samples=len(dev),
+                total_samples=len(rows),
                 matches_by_method=stats,
                 errors=errors,
                 output_file=output_buffer.getvalue()
@@ -729,13 +832,81 @@ JSON:\n{json.dumps(parsed_dict, ensure_ascii=False)}"""
             logger.error(f"Top-level processing failed: {e}", exc_info=True)
             return ProcessingResult(success=False, samples_processed=0, total_samples=0, matches_by_method={}, errors=[str(e)])
 
+    @staticmethod
+    def _load_sample_log(dev_log_file: BytesIO, errors: List[str]) -> Tuple[List[str], List[List[str]]]:
+        """Return normalized column names and non-blank rows, as text, from the first sheet of the log.
+        
+        Other sheets that look like sample logs are not processed, so they are reported in errors."""
+        # dtype=object and keep_default_na=False keep IDs as integers and text such as "N/A" intact
+        sheets = pd.read_excel(dev_log_file, sheet_name=None, header=None, dtype=object, keep_default_na=False)
+        
+        def as_text(raw):
+            return [[cell_text(v) for v in r] for r in raw.values.tolist()]
+        
+        def header_row(rows):
+            return next((i for i, r in enumerate(rows[:10]) if 'sample name' in map(normalize_label, r)), None)
+        
+        names = list(sheets)
+        rows = as_text(sheets[names[0]])
+        header = header_row(rows)
+        if header is None:
+            header = 1  # historical layout: a title row, then the headers
+            errors.append(f"No 'Sample Name' column found in sheet '{names[0]}'")
+        for name in names[1:]:
+            if header_row(as_text(sheets[name])) is not None:
+                errors.append(f"Sheet '{name}' also contains samples but was not processed; "
+                              "only the first sheet is read")
+        columns = [normalize_label(c) for c in rows[header]] if len(rows) > header else []
+        return columns, [r for r in rows[header + 1:] if any(r)]
+    
+    @staticmethod
+    def _unique_tab_name(name: str, existing: List[str]) -> str:
+        """Excel tab name: at most 31 characters, no reserved characters, unique ignoring case"""
+        base = re.sub(r'[\\/*?[\]:]+', '_', ' '.join(name.split())).strip("' ") or 'Sample'
+        if len(base) > 31:
+            base = base[:28].rstrip("' ") + '...'
+        taken = {n.lower() for n in existing}
+        title, n = base, 1
+        while title.lower() in taken:
+            n += 1
+            suffix = f' ({n})'
+            title = base[:31 - len(suffix)].rstrip("' ") + suffix
+        return title
+    
+    def _write_field(self, sheet: Worksheet, key: str, value: str, written: set):
+        """Write a mapped field as literal text; append if this run already wrote to the same cell"""
+        col, row = self.template_mapping[key]
+        cell = sheet[f'{col}{row}']
+        if isinstance(cell, MergedCell):
+            merged = next(m for m in sheet.merged_cells.ranges if cell.coordinate in m)
+            cell = sheet.cell(merged.min_row, merged.min_col)
+        value = cell_text(value)
+        if cell.coordinate in written:
+            value = join_text(cell.value, value)
+        cell.value = value or None
+        if value:
+            cell.data_type = 's'  # "=..." and "#N/A" from the log are text, not formulas or errors
+            written.add(cell.coordinate)
+            logger.info(f"Filled {cell.coordinate} ({key}) with: {value}")
+    
     def _refresh_template_mapping(self, sheet: Worksheet):
         """Scan the template sheet at runtime and update self.template_mapping based on placeholder text.
         This makes the pipeline resilient to future template edits without needing code changes."""
         try:
+            self.template_mapping = dict(self.default_template_mapping)
+            # The label beside a cell is authoritative; placeholder text is the fallback
+            field_labels = {'season created': 'season_gender', 'factory ref #': 'factory_ref', 'color': 'color_name'}
             dynamic_map = {}
+            label_map = {}
             for row in range(1, 30):
                 for col in [2, 8, 12]:  # B, H, L columns likely to contain placeholders
+                    beside = [sheet.cell(row=row, column=c).value for c in range(col - 1, max(col - 3, 0), -1)]
+                    label = normalize_label(next((v for v in beside if v), ''))
+                    label_key = field_labels.get(label)
+                    if not label_key and label in LABEL_ALIASES:
+                        label_key = CATEGORY_KEYS[LABEL_ALIASES[label][0]]
+                    if label_key:
+                        label_map.setdefault(label_key, (openpyxl.utils.get_column_letter(col), row))
                     cell_val = str(sheet.cell(row=row, column=col).value or '').lower()
                     if not cell_val:
                         continue
@@ -755,7 +926,7 @@ JSON:\n{json.dumps(parsed_dict, ensure_ascii=False)}"""
                         key = 'insole'
                     elif 'midsole' in cell_val:
                         key = 'midsole'
-                    elif 'outsole treatment' in cell_val or 'outsole_treatment' in cell_val:
+                    elif 'outsole' in cell_val and ('treatment' in cell_val or 'textile' in cell_val):
                         key = 'outsole_treatment'
                     elif 'outsole' in cell_val:
                         key = 'outsole'
@@ -783,7 +954,7 @@ JSON:\n{json.dumps(parsed_dict, ensure_ascii=False)}"""
                     if key:
                         dynamic_map[key] = (openpyxl.utils.get_column_letter(col), row)
             # Merge with existing map – fallback to defaults if not discovered
-            self.template_mapping.update(dynamic_map)
+            self.template_mapping.update({**dynamic_map, **label_map})
             logger.info(f"Template mapping auto-refreshed: {self.template_mapping}")
         except Exception as e:
             logger.warning(f"Template mapping refresh failed, using defaults: {e}") 

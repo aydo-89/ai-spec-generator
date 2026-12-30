@@ -374,10 +374,10 @@ if st.button("Generate Spec Sheets"):
                 st.info(f"""
                 - **Total Samples:** {result.total_samples}
                 - **Samples Processed:** {result.samples_processed}
-                - **Exact Matches:** {result.matches_by_method.get('exact', 0)}
-                - **Fuzzy Matches:** {result.matches_by_method.get('fuzzy', 0)}
-                - **AI Matches:** {result.matches_by_method.get('ai', 0)}
-                - **No Matches:** {result.matches_by_method.get('no_match', 0)}
+                - **Exact Matches:** {result.matches_by_method.get('exact_matches', 0)}
+                - **Fuzzy Matches:** {result.matches_by_method.get('fuzzy_matches', 0)}
+                - **AI Matches:** {result.matches_by_method.get('ai_matches', 0)}
+                - **No Matches:** {result.matches_by_method.get('no_matches', 0)}
                 """)
                 
                 if result.errors:
