@@ -1,6 +1,7 @@
 import re
 import json
 import difflib
+from collections import Counter
 import pathlib
 import pandas as pd
 from openpyxl import load_workbook, Workbook
@@ -52,7 +53,10 @@ nickel gunmetal rust charcoal ecru khaki turquoise teal light dark""".split())
 FINISH_WORDS = {'light', 'dark', 'gold', 'silver', 'brass', 'copper', 'bronze', 'nickel', 'gunmetal'}
 FILLER_WORDS = {'a', 'and', 'the', 'of', 'in', 'with', 'color', 'material'}
 # Words that change what a material is; a match may not introduce them
-CONTRARY_WORDS = {'faux', 'fake', 'synthetic', 'vegan', 'imitation', 'off', 'non', 'unlined'}
+CONTRARY_WORDS = {'faux', 'fake', 'synthetic', 'vegan', 'imitation', 'off', 'non', 'unlined',
+                  'pu', 'pvc', 'bonded'}
+# Words that make a match a different part, unless its code was given
+COMPONENT_WORDS = {'lace', 'laces', 'tape', 'binding', 'cement', 'thread', 'label', 'elastic', 'eyelet', 'buckle'}
 
 CODE_RE = re.compile(r'\b([A-Z]+-?\d+(?:-\d+)?)\b', re.IGNORECASE)
 NOTE_RE = re.compile(r'\b(advise|measure|please|ensure|inform|confirm|provide)\b', re.IGNORECASE)
@@ -65,11 +69,15 @@ BULLET_RE = re.compile(r'^\s*(?:[-*\u2022\u2013]|\d+[.)])\s+')
 LABEL = r"[A-Za-z](?:[\w /()&.'#]|(?<=\w)-(?=\w)){0,40}?"
 _KNOWN = '|'.join(re.escape(a).replace('/', r'\s*/\s*') for a in sorted(LABEL_ALIASES, key=len, reverse=True))
 _KNOWN = rf'(?:{_KNOWN})(?:\s+materials?)?(?:\s*\([^)]*\))?'
-# Within a line a known label starts an item after punctuation, or after a space if capitalized
+_COMBINED = rf'{_KNOWN}(?:\s*[/+,]\s*{_KNOWN})+'  # "Lining + Sock"
+# Within a line a known label starts an item after punctuation, or after a space unless the
+# word before it makes it part of a phrase ("Main sole and upper:")
 INLINE_LABEL_RE = re.compile(
-    rf'(?P<sep>[,;|]|\.(?=\s)|\s[-\u2013]|\s/(?=\s)|'
-    rf'(?<!\band)(?<!\bmain)(?<!\bwith)(?<!\bfor)(?<!\bof)(?<!&)(?P<space>\s)(?=\s*(?-i:[A-Z])))'
-    rf'\s*(?P<label>{_KNOWN})\s*:', re.IGNORECASE)
+    r'(?:[,;|/]|\.(?=\s)|\s[-\u2013]|'
+    + ''.join(rf'(?<!\b{w})' for w in ('and', 'main', 'with', 'for', 'of', 'to', 'on', 'the', 'match', 'matching'))
+    + rf'(?<!&)(?P<space>\s))\s*(?P<label>{_KNOWN}(?:\s*[/+]\s*{_KNOWN})*)\s*:', re.IGNORECASE)
+FIRST_LABEL_RE = re.compile(rf'\s*(?P<label>(?i:{_COMBINED})|{LABEL})\s*:')
+THREAD_RE = re.compile(r'[Mm]?\d+(?:[\s-]+[Mm]?\d+)*')  # thread numbers: "360", "M63 - 360"
 
 
 def cell_text(value) -> str:
@@ -104,7 +112,7 @@ def resolve_label(label) -> Optional[Tuple[str, bool]]:
             return LABEL_ALIASES[candidate]
     if 'stitch' in name:
         return None
-    parts = name.split('/')
+    parts = [p.strip() for p in re.split(r'[/+,]', name)]
     if len(parts) > 1:  # "Lining/sock": file under the first part, keep the full label
         found = next(filter(None, map(resolve_label, parts)), None)
         return (found[0], True) if found else None
@@ -141,11 +149,29 @@ def loses_detail(raw: str, candidate: str) -> bool:
     return any(t in COLOR_WORDS or re.search(r'\d', t) for t in missing)
 
 
+def same_word(a: str, b: str) -> bool:
+    """True for spelling variants of a word: one letter missing or letters swapped (fiber/fibre)."""
+    if a[0] != b[0]:
+        return False
+    short, long = sorted((a, b), key=len)
+    if len(long) - len(short) == 1:
+        return any(long[:i] + long[i + 1:] == short for i in range(len(long)))
+    return len(a) >= 5 and sorted(a) == sorted(b)
+
+
 def loses_words(raw: str, candidate: str) -> bool:
     """True if a word in raw has no counterpart (allowing typos) in candidate."""
     have = material_tokens(candidate)
-    return any(all(t[0] != c[0] or fuzz.ratio(t, c) < 80 for c in have)
-               for t in material_tokens(raw) - have - FILLER_WORDS)
+    return any(not any(same_word(t, c) for c in have) for t in material_tokens(raw) - have - FILLER_WORDS)
+
+
+def contradicts(context: str, candidate: str) -> bool:
+    """True if candidate has a color or measurement where context, the rest of the cell, states another."""
+    stated, offered = material_tokens(context), material_tokens(CROSS_REF_RE.sub(' ', candidate))
+    colors = stated & COLOR_WORDS
+    sizes = {t for t in stated if re.fullmatch(rf'[\d.]+{UNITS}', t)}
+    return bool(colors and offered & COLOR_WORDS - colors) or bool(
+        sizes and {t for t in offered if re.fullmatch(rf'[\d.]+{UNITS}', t)} - sizes)
 
 
 def adds_conflict(raw: str, candidate: str, by_code: bool = False) -> bool:
@@ -154,7 +180,7 @@ def adds_conflict(raw: str, candidate: str, by_code: bool = False) -> bool:
     A matching code may supply the color when raw gives none."""
     raw_tokens = material_tokens(raw)
     added = material_tokens(CROSS_REF_RE.sub(' ', candidate)) - raw_tokens
-    return bool(added & CONTRARY_WORDS) or (
+    return bool(added & CONTRARY_WORDS) or bool(added & COMPONENT_WORDS and not by_code) or (
         bool(added & COLOR_WORDS) and not (by_code and not raw_tokens & COLOR_WORDS))
 
 
@@ -261,7 +287,14 @@ class AISpecProcessor:
             logger.error(f"Error loading BOM: {e}")
             return False
     
-    def parse_vendor_materials(self, upper_text: str, sole_text: str, model: str = "gpt-4.1-mini") -> Dict[str, str]:
+    @staticmethod
+    def _combined_text(upper_text: str, sole_text: str, lining_text: str) -> str:
+        """Vendor text for a prompt; the lining line appears only when the log has a lining value"""
+        lining = f"Lining materials: {lining_text}\n" if lining_text else ""
+        return f"Upper materials: {upper_text}\n{lining}Sole materials: {sole_text}"
+    
+    def parse_vendor_materials(self, upper_text: str, sole_text: str, model: str = "gpt-4.1-mini",
+                               lining_text: str = "") -> Dict[str, str]:
         """AI-enhanced parsing of vendor material descriptions with intelligent categorization"""
         if not isinstance(upper_text, str):
             upper_text = ""
@@ -272,7 +305,7 @@ class AISpecProcessor:
             
         try:
             # Combine all material text for AI analysis
-            combined_text = f"Upper materials: {upper_text}\nSole materials: {sole_text}"
+            combined_text = self._combined_text(upper_text, sole_text, lining_text)
             
             # Build category section dynamically from template keys
             cat_lines = []
@@ -364,11 +397,11 @@ Return ONLY valid JSON with ALL information categorized:
         except Exception as e:
             logger.warning(f"AI parsing error: {e}")
             # Fallback to regex parsing
-            fallback_result = self._regex_parse_materials(upper_text, sole_text)
+            fallback_result = self._regex_parse_materials(upper_text, sole_text, lining_text)
             logger.info(f"Fallback parsing result: {fallback_result}")
             return fallback_result
     
-    def _regex_parse_materials(self, upper_text: str, sole_text: str) -> Dict[str, str]:
+    def _regex_parse_materials(self, upper_text: str, sole_text: str, lining_text: str = "") -> Dict[str, str]:
         """Fallback regex parsing for vendor materials"""
         materials = {}
         
@@ -377,13 +410,14 @@ Return ONLY valid JSON with ALL information categorized:
         def add(category: str, value: str):
             materials[category] = add_text(materials.get(category, ''), value)
         
-        for text, default, source in ((upper_text, 'Upper', 'Upper'), (sole_text, 'Outsole', 'Sole')):
+        for text, default, source in ((upper_text, 'Upper', 'Upper'), (lining_text, 'Lining', None),
+                                      (sole_text, 'Outsole', 'Sole')):
             items = self._split_labels(text)
             
             # Text before any label: the first comma-separated part is the material, the rest go to Other
             lead_count = next((i for i, (label, _) in enumerate(items) if label), len(items))
             lead = '\n'.join(value for _, value in items[:lead_count])
-            parts = [p.strip() for p in re.split(r',(?!\d)', lead) if p.strip()]
+            parts = [p.strip() for p in (re.split(r',(?!\d)', lead) if source else [lead]) if p.strip()]
             for i, part in enumerate(parts):
                 add(default if i == 0 else 'Other', part if i == 0 else f"{source} material: {part}")
             
@@ -400,11 +434,15 @@ Return ONLY valid JSON with ALL information categorized:
                     if pending:
                         add(current, f"{pending}: {value}")
                     else:
-                        add('Notes' if NOTE_RE.match(value) else current, value)
+                        add('Notes' if NOTE_RE.match(value) and not group_open else current, value)
                     pending = None
                     continue
                 pending = None
-                if known:
+                if known and known[0] == 'Upper' and default == 'Lining':
+                    known = ('Lining', True)  # the upper part of the lining
+                if group_open and 'Stitching' in current and THREAD_RE.fullmatch(value):
+                    keep_label = True  # thread numbers listed per component
+                elif known:
                     current, keep_label = known
                     group_open = not value
                 elif name in QUALIFIER_LABELS or group_open:
@@ -428,11 +466,11 @@ Return ONLY valid JSON with ALL information categorized:
         category labels do, so "Microfiber, Color: Brown" stays together."""
         items = []
         for line in re.split(r'[\r\n]+', text):
-            line = BULLET_RE.sub('', line)
+            line = BULLET_RE.sub('', re.sub(r'\s+', ' ', line))
             starts = []  # (start of item, label, start of value)
-            first = re.match(rf'\s*({LABEL})\s*:', line)
+            first = FIRST_LABEL_RE.match(line)
             if first:
-                starts.append((0, first.group(1), first.end()))
+                starts.append((0, first.group('label'), first.end()))
             for m in INLINE_LABEL_RE.finditer(line):
                 if first and m.end() == first.end():
                     # "Brown Suede / Lining:" is a material then a label; "Sock / Lining:" is one label
@@ -448,8 +486,10 @@ Return ONLY valid JSON with ALL information categorized:
                 items.append((label.strip(), line[begin:end].strip(' ,;|/')))
         return items
     
-    def standardize_material(self, raw_material: str, model: str = "gpt-4.1-mini") -> MaterialMatch:
-        """Enhanced material standardization with BOM cross-reference and 90% confidence threshold"""
+    def standardize_material(self, raw_material: str, model: str = "gpt-4.1-mini", context: str = "") -> MaterialMatch:
+        """Enhanced material standardization with BOM cross-reference and 90% confidence threshold.
+        
+        context is the rest of the vendor's text for this material; a match may not contradict it."""
         if not isinstance(raw_material, str) or not raw_material.strip():
             return MaterialMatch(raw_material, raw_material, 0.0, 'no_match')
         
@@ -473,7 +513,7 @@ Return ONLY valid JSON with ALL information categorized:
         coded = dict.fromkeys(m for c in codes for m in self.material_codes.get(c, []))
         code_match, _ = self._best_candidate(clean_material, [
             m for m in coded if not loses_detail(clean_material, m) and not loses_words(clean_material, m)
-            and not adds_conflict(clean_material, m, by_code=True)])
+            and not adds_conflict(clean_material, m, by_code=True) and not contradicts(context, m)])
         if code_match:
             logger.info(f"Found code match: {code_match}")
             return MaterialMatch(
@@ -497,7 +537,7 @@ Return ONLY valid JSON with ALL information categorized:
         best_match, best_ratio = self._best_candidate(
             clean_material,
             [m for m in self.materials if not loses_detail(clean_material, m) and not loses_words(clean_material, m)
-             and not adds_conflict(clean_material, m)])
+             and not adds_conflict(clean_material, m) and not contradicts(context, m)])
         if best_match and best_ratio >= 0.90:
             logger.info(f"Found high-confidence fuzzy match ({best_ratio:.2f}): {best_match}")
             return MaterialMatch(
@@ -510,7 +550,7 @@ Return ONLY valid JSON with ALL information categorized:
         
         # 4. Try AI-enhanced matching for partial descriptions
         ai_result = self._ai_material_match(clean_material, model=model)
-        if ai_result and ai_result.confidence >= 0.90:
+        if ai_result and ai_result.confidence >= 0.90 and not contradicts(context, ai_result.standardized):
             logger.info(f"Found AI match: {ai_result.standardized}")
             return ai_result
         
@@ -645,7 +685,8 @@ Return ONLY the color name (one or two words max):"""
                         return word.capitalize()
             return "Natural"
     
-    def validate_materials(self, upper_text: str, sole_text: str, parsed_dict: Dict[str, str], model: str = "gpt-4.1-mini") -> Dict[str, str]:
+    def validate_materials(self, upper_text: str, sole_text: str, parsed_dict: Dict[str, str], model: str = "gpt-4.1-mini",
+                           lining_text: str = "") -> Dict[str, str]:
         """Run an additional AI validation pass to ensure nothing is omitted and everything is categorized correctly.
 
         The validator compares the original vendor text with the initially-parsed dictionary and returns a corrected
@@ -655,7 +696,7 @@ Return ONLY the color name (one or two words max):"""
         3. Never removes or alters existing information unless it is clearly duplicated.
         """
         try:
-            combined_text = f"Upper materials: {upper_text}\nSole materials: {sole_text}"
+            combined_text = self._combined_text(upper_text, sole_text, lining_text)
             draft_json = json.dumps(parsed_dict, ensure_ascii=False)
 
             prompt = f"""You are validating a footwear materials parsing task. Below is the ORIGINAL vendor text followed by an INITIAL JSON categorization.  
@@ -685,17 +726,18 @@ INITIAL JSON:
                 corrected = self._canonical_materials(corrected)
                 # Restore text the validator dropped or shortened
                 draft = self._canonical_materials(parsed_dict)
-                kept = set().union(*(material_tokens(v) for v in corrected.values()))
+                
+                def tokens(value):
+                    return material_tokens(re.sub(rf'^{LABEL}:', '', value))
+                
+                # Count categories per word, so "Tan" kept in Upper does not hide "Tan" lost from Lining
+                before = Counter(t for v in draft.values() for t in tokens(v))
+                after = Counter(t for v in corrected.values() for t in tokens(v))
+                category_words = {t for k in corrected for t in material_tokens(k)}
                 for k, v in draft.items():
-                    tokens = material_tokens(re.sub(rf'^{LABEL}:', '', v))
-                    if tokens - kept:
-                        now = corrected.get(k, '')
+                    now = corrected.get(k, '')
+                    if any(after[t] < before[t] for t in tokens(v) - material_tokens(now) - category_words):
                         corrected[k] = v if material_tokens(now) <= material_tokens(v) else join_text(now, v)
-                    elif k not in corrected and k != 'Other':
-                        moved = any(tokens <= material_tokens(new) and not tokens <= material_tokens(draft.get(other, ''))
-                                    for other, new in corrected.items())
-                        if not moved:
-                            corrected[k] = v
                 return corrected
         except Exception as e:
             logger.warning(f"Validation AI error: {e}")
@@ -724,7 +766,7 @@ INITIAL JSON:
         for key, val in self._canonical_materials(parsed).items():
             kept = []
             about = '' if key == 'Other' else f'{key}: '  # say which component a request is about
-            for segment in re.split(r'\s*[;\n]\s*', val) if key != 'Notes' else [val]:
+            for segment in map(str.strip, re.split(r'[;\n]', val)) if key != 'Notes' else [val]:
                 low = segment.lower()
                 note = NOTE_RE.search(segment) if key != 'Notes' else None
                 if note:
@@ -856,17 +898,16 @@ JSON:\n{json.dumps(parsed_dict, ensure_ascii=False)}"""
                     upper_text = field('upper', is_upper)
                     sole_text = field('sole ref # only', 'sole', is_sole)
                     lining_text = field('lining')
-                    if lining_text:
-                        # Some logs keep the lining in its own column; the heading keeps its lines together
-                        upper_text = f"{upper_text}\nLining:\n{lining_text}".strip()
                     
-                    parsed_materials = self.parse_vendor_materials(upper_text, sole_text, model=model)
+                    parsed_materials = self.parse_vendor_materials(upper_text, sole_text, model=model,
+                                                                   lining_text=lining_text)
                     # NEW – run validation pass to ensure nothing omitted
-                    parsed_materials = self.validate_materials(upper_text, sole_text, parsed_materials, model=model)
+                    parsed_materials = self.validate_materials(upper_text, sole_text, parsed_materials, model=model,
+                                                               lining_text=lining_text)
                     # Heuristic post-processing
                     parsed_materials = self._post_process_materials(parsed_materials)
                     # QA completeness review
-                    parsed_materials = self._qa_review(f"Upper: {upper_text}\nSole: {sole_text}", parsed_materials, model=model)
+                    parsed_materials = self._qa_review(self._combined_text(upper_text, sole_text, lining_text), parsed_materials, model=model)
                     logger.info(f"Parsed materials for {tab_name}: {parsed_materials}")
                     
                     # --- Infer Color ---
@@ -883,10 +924,14 @@ JSON:\n{json.dumps(parsed_dict, ensure_ascii=False)}"""
                         else:
                             stats[f'{method}_matches'] += 1
                     
-                    def standardize(text: str) -> str:
+                    def standardize(text: str, column: str = '') -> str:
                         """Match each listed item on its own so one extra detail does not block the rest"""
                         whole = ' '.join(text.lower().split()) in self.exact_lookup
-                        matches = [self.standardize_material(t, model=model)
+                        # Comma-separated leftovers of an unlabelled cell sit in Other
+                        rest = [t for t in parsed_materials.get('Other', '').split('; ')
+                                if column and t.startswith(f'{column} material: ')]
+                        context = join_text(text, *rest)
+                        matches = [self.standardize_material(t, model=model, context=context)
                                    for t in ([text] if whole else text.split('; '))]
                         for match in matches:
                             update_stats(match.method)
@@ -895,7 +940,7 @@ JSON:\n{json.dumps(parsed_dict, ensure_ascii=False)}"""
                     # Process Upper first to handle "matching upper" dependencies
                     upper_material_standardized = ""
                     if parsed_materials.get('Upper'):
-                        upper_material_standardized = standardize(parsed_materials['Upper'])
+                        upper_material_standardized = standardize(parsed_materials['Upper'], 'Upper')
                         processed_materials['upper'] = upper_material_standardized
                     
                     # Process remaining materials
@@ -909,7 +954,7 @@ JSON:\n{json.dumps(parsed_dict, ensure_ascii=False)}"""
                             final_material = re.sub('matching upper', lambda _: upper_material_standardized, raw_material, flags=re.IGNORECASE)
                             logger.info(f"Substituted 'matching upper' in {category}: {final_material}")
                         else:
-                            final_material = standardize(raw_material)
+                            final_material = standardize(raw_material, 'Sole' if category == 'Outsole' else '')
                         
                         processed_materials[category_key] = final_material
 

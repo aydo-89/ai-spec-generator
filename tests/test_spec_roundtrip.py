@@ -9,6 +9,7 @@ import os
 import random
 import subprocess
 import sys
+import time
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
@@ -296,6 +297,14 @@ def test_moved_template_rows_are_followed_and_mapping_does_not_leak():
      {'Upper': 'Suede', 'Lining': 'Pile', 'Trim': 'lace', 'Hardware': 'brass'}),
     ('Brown Suede / Lining: Pile', '', {'Upper': 'Brown Suede', 'Lining': 'Pile'}),
     ('Reg stitching: Main sole and upper: 360', '', {'Reg Stitching': 'Main sole and upper: 360'}),
+    ('Upper: Suede\nLining + Sock: Pile', '', {'Upper': 'Suede', 'Lining': 'Lining + Sock: Pile'}),
+    ('Upper: Suede\nLining, Sock: Pile', '', {'Upper': 'Suede', 'Lining': 'Lining, Sock: Pile'}),
+    ('Upper: Suede 1.2mm/Lining: Pile', '', {'Upper': 'Suede 1.2mm', 'Lining': 'Pile'}),
+    ('Upper: brown suede lining: tan pile', 'Outsole: TPR midsole: EVA',
+     {'Upper': 'brown suede', 'Lining': 'tan pile', 'Outsole': 'TPR', 'Midsole': 'EVA'}),
+    ('Upper: Suede\nAssembly stitching:\nUpper: 360\nOutsole: M63', 'TPR',
+     {'Upper': 'Suede', 'Reg Stitching': 'Upper: 360; Outsole: M63', 'Outsole': 'TPR'}),
+    ('Assembly stitching:\nUpper: Suede', '', {'Upper': 'Suede'}),
     ('Lining: Pile\nHeel tab:\nBlack TPU', '', {'Lining': 'Pile', 'Other': 'Heel tab: Black TPU'}),
     ('', '', {}),
 ])
@@ -347,6 +356,12 @@ def test_post_processing_moves_but_never_drops(parsed, expected):
     ('Unlined brown cow suede', ['Lined brown cow suede'], None, 'no_match'),
     ('Black leather', ['Black pleather'], None, 'no_match'),
     ('Tan', ['Tan Felt'], None, 'no_match'),
+    ('Black leather', ['Black PU leather'], None, 'no_match'),
+    ('Brown suede', ['Brown suede lace'], None, 'no_match'),
+    ('Polyester foam 5mm', ['Polyether foam 5mm'], None, 'no_match'),
+    ('Painted tan canvas', ['Printed tan canvas'], None, 'no_match'),
+    ('Brown linen fabric', ['Brown lined fabric'], None, 'no_match'),
+    ('HX-11', ['HX-11 brass eyelet'], 'HX-11 brass eyelet', 'exact'),
     # Number formats.
     ('.5 mm grey felt', ['5 mm grey felt', '0.5 mm grey felt'], '0.5 mm grey felt', 'fuzzy'),
     ('100% wool felt', ['100 % wool felt'], '100 % wool felt', 'fuzzy'),
@@ -413,10 +428,10 @@ def test_notes_share_the_merged_notes_cell_with_the_sample_number():
 def test_failed_sample_leaves_no_half_filled_sheet(monkeypatch):
     p = processor()
     real = p.parse_vendor_materials
-    def flaky(upper, sole, model=None):
+    def flaky(upper, sole, **kw):
         if 'Boom' in upper:
             raise ValueError('synthetic failure')
-        return real(upper, sole)
+        return real(upper, sole, **kw)
     monkeypatch.setattr(p, 'parse_vendor_materials', flaky)
     result = p.process_spec_sheets(make_log(sample(), sample(name='Bad', upper='Boom')), make_template())
     assert result.success and result.samples_processed == 1 and result.total_samples == 2
@@ -437,6 +452,29 @@ def test_lining_column_does_not_disturb_the_upper_column():
     assert ws['H9'].value == 'Tan pile'
 
 
+def test_lining_column_is_parsed_on_its_own():
+    ws = only(sample(upper='Body: Brown suede\nCollar: Tan knit', lining='Upper: Tan pile\nSock: Shearling'))
+    assert (ws['H6'].value, ws['H9'].value, ws['H10'].value) == (
+        'Body: Brown suede; Collar: Tan knit', 'Upper: Tan pile', 'Shearling')
+    ws = only(sample(lining='Please advise'))
+    assert ws['B26'].value == 'SO-1; Lining: Please advise'
+    p = processor()
+    p.process_spec_sheets(make_log(sample(lining='Tan pile')), make_template())
+    assert 'Lining materials: Tan pile' in p.client.prompts[0]
+
+
+@pytest.mark.parametrize('upper,sole,bom,expected', [
+    ('Upper: MB2\nColor: black', None, 'MB2 color tan', {'H6': 'MB2; Color: black'}),
+    ('MB2, black', None, 'MB2 color tan', {'H6': 'MB2', 'H19': 'Upper material: black'}),
+    (None, 'Black TPR, 4mm', 'Black TPR 6mm', {'H14': 'Black TPR', 'H19': 'Sole material: 4mm'}),
+    ('Upper: W9001 suede; 1.2mm', None, 'W9001 suede 1.4mm', {'H6': 'W9001 suede; 1.2mm'}),
+    ('Upper: MB2\nColor: tan', None, 'MB2 color tan', {'H6': 'MB2 color tan; Color: tan'}),
+])
+def test_match_may_not_contradict_the_rest_of_the_cell(upper, sole, bom, expected):
+    ws = only(sample(upper=upper, sole=sole), bom=[bom])
+    assert {ref: ws[ref].value for ref in expected} == expected
+
+
 def test_requests_name_their_component():
     ws = only(sample(upper='Upper: Felt\nLining: please advise'))
     assert ws['B26'].value == 'SO-1; Lining: please advise'
@@ -449,6 +487,22 @@ def test_validator_cannot_drop_or_shorten_values():
     p.client = StubClient({'Upper': 'Felt', 'Hardware': 'Brass ring'})
     assert p.validate_materials('', '', {'Upper': 'Felt', 'Other': 'Ring: Brass ring'}) == {
         'Upper': 'Felt', 'Hardware': 'Brass ring'}
+    for draft, reply, expected in [
+        ({'Upper': 'Tan Suede 1.2mm', 'Lining': 'Tan Felt 1.2mm'},
+         {'Upper': 'Tan Suede 1.2mm', 'Lining': 'Tan Felt'}, None),
+        ({'Upper': 'Brown Suede', 'Other': 'Heel tab: Brown Suede'}, {'Upper': 'Brown Suede', 'Other': ''}, None),
+        ({'Upper': 'Brown Suede, Tan Pile lining', 'Outsole': 'EVA midsole, TPR'},
+         *[{'Upper': 'Brown Suede', 'Lining': 'Tan Pile', 'Midsole': 'EVA', 'Outsole': 'TPR'}] * 2),
+    ]:
+        p.client = StubClient(reply)
+        assert p.validate_materials('', '', draft) == (expected or draft)
+
+
+def test_long_cells_parse_quickly():
+    start = time.perf_counter()
+    for text in ('Upper: ' + 'brown suede ' * 2700, 'lining, ' * 4000, 'a ' * 16000, ' ' * 32000, 'x\n' * 16000):
+        processor()._regex_parse_materials(text, '')
+    assert time.perf_counter() - start < 20
 
 
 @pytest.mark.parametrize('upper,sole', [('Upper Material', 'Sole (Ref# only)'), ('Uppers', 'Outsole')])
