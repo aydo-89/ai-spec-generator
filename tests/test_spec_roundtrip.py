@@ -411,7 +411,7 @@ def test_model_reply_variants_do_not_drop_fields():
               'Lining': 'pile matching upper'}
     # The validator drops two fields; QA adds a missing phrase.
     validated = {'Upper': 'Felt', 'Mystery': 'cork wrap', 'Other': 'kraft tag', 'Trim': ['lace', 'cord']}
-    ws = only(sample(), replies=[parsed, validated, {'missing': ['heel tab']}, 'Tan'])
+    ws = only(sample(upper=None, sole=None), replies=[parsed, validated, {'missing': ['heel tab']}, 'Tan'])
     assert ws['L3'].value == 'Tan'
     assert ws['H6'].value == 'Felt'
     assert ws['H8'].value == 'lace; cord'
@@ -582,3 +582,38 @@ def test_generated_labelled_cells_lose_nothing():
             assert holders == [label if label in CATEGORY_KEYS else
                                'Sock Label' if label == 'Sock label' else
                                'Other' if 'Sock label' in picked else fallback], (cell, parsed)
+
+
+# --- completeness check on model output ------------------------------------
+
+COMPLETE_CELL = 'Upper: Tan Suede, 1.2mm\nTrim: lace\nHeel tab: black TPU'
+
+
+@pytest.mark.parametrize('reply,cells,warned', [
+    # Omitted by the model, and unnoticed by its validation and QA passes.
+    ({'Upper': 'Tan Suede'},
+     {'H6': 'Tan Suede', 'H8': 'lace', 'H9': 'Tan Suede', 'H14': 'TPR',
+      'H19': 'Upper: 1.2mm; Heel tab: black TPU'}, True),
+    # Complete, though refiled, respelled or reformatted: left exactly as the model gave it.
+    ({'Upper': 'Tan Suede 1.2 mm', 'Lining': 'Tan Suede', 'Hardware': 'lace', 'Outsole': 'TPR',
+      'Trim': 'Heel tab - black TPU'},
+     {'H6': 'Tan Suede 1.2 mm', 'H8': 'Heel tab - black TPU', 'H18': 'lace', 'H19': None}, False),
+])
+def test_text_the_model_omits_is_restored_and_reported(reply, cells, warned):
+    result, wb = run(sample(upper=COMPLETE_CELL, lining='Tan Suede', sole='TPR'),
+                     replies=[reply, reply, {'missing': []}, 'Tan'])
+    ws = wb.worksheets[0]
+    assert {ref: ws[ref].value for ref in cells} == cells
+    assert bool([e for e in result.errors if "'Alpha'" in e and 'left out' in e]) == warned
+
+
+def test_completeness_check_never_fires_on_the_offline_parser():
+    parts = ['Upper: Brown Suede, 1.2 mm', 'Tan felt', 'Lining: please advise', 'Ball stitching: ecru',
+             'Stitching:', 'Vamp: M63-360', 'Heel tab:', 'Color: Tan', 'Trim: lace; cord', 'Lining + Sock: Pile',
+             'Outsole material: TPR 4mm', '- Hardware (eyelet): brass', 'Upper: Brown Suede, 1.2 mm']
+    for seed in range(150):
+        rng = random.Random(seed)
+        texts = ['\n'.join(rng.sample(parts, rng.randint(0, 5))) for _ in range(3)]
+        p = processor()
+        parsed = p._post_process_materials(p._regex_parse_materials(*texts))
+        assert p._restore_missing(parsed, *texts) == (parsed, []), texts

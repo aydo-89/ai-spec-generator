@@ -805,6 +805,46 @@ INITIAL JSON:
             del adjusted['Other']
         return adjusted
     
+    def _restore_missing(self, parsed: Dict[str, str], upper_text: str, sole_text: str,
+                         lining_text: str = "") -> Tuple[Dict[str, str], List[str]]:
+        """Compare the vendor text with the parsed values, without a model, and put back what is absent.
+        
+        Returns the completed dictionary and the restored pieces. A piece returns to its own category
+        if that is blank, otherwise to Other with its label."""
+        result = dict(parsed)
+        pieces = []  # (category or None, label, text)
+        for text, default in ((upper_text, 'Upper'), (lining_text, 'Lining'), (sole_text, 'Outsole')):
+            category, label = default, default
+            for name, value in self._split_labels(text):
+                if name:
+                    known = resolve_label(name)
+                    label = name
+                    category = known[0] if known and not known[1] else None
+                    if category == 'Upper' and default == 'Lining':
+                        category = None  # the upper part of the lining
+                pieces += [(category, label, p.strip()) for p in re.split(r'[;,](?!\d)', value) if p.strip()]
+        
+        pieces = list(dict.fromkeys(pieces))  # a repeated line needs to survive only once
+        
+        before = Counter(t for _, _, piece in pieces for t in material_tokens(piece))
+        after = Counter(t for k, v in parsed.items() for part in re.split(r'[;,](?!\d)', v)
+                        for t in material_tokens(part))
+        present = set(after) | {t for k in parsed for t in material_tokens(k)}
+        restored = []
+        for category, label, piece in pieces:
+            tokens = material_tokens(piece) - FILLER_WORDS
+            absent = any(not any(same_word(t, p) for p in present) for t in tokens - present)
+            # Words kept for one component can hide the loss of another that shares them
+            hidden = category and category not in parsed and any(after[t] < before[t] for t in tokens)
+            if not (absent or hidden):
+                continue
+            restored.append(f"{label}: {piece}")
+            if category and category not in parsed:
+                result[category] = add_text(result.get(category, ''), piece)
+            else:
+                result['Other'] = add_text(result.get('Other', ''), f"{label}: {piece}")
+        return result, restored
+    
     def _qa_review(self, original_text: str, parsed_dict: Dict[str, str], model: str = "gpt-4.1-mini") -> Dict[str, str]:
         """Ask LLM to list any substrings missing from parsed_dict; append them to Other."""
         try:
@@ -919,6 +959,12 @@ JSON:\n{json.dumps(parsed_dict, ensure_ascii=False)}"""
                     parsed_materials = self._post_process_materials(parsed_materials)
                     # QA completeness review
                     parsed_materials = self._qa_review(self._combined_text(upper_text, sole_text, lining_text), parsed_materials, model=model)
+                    # Final completeness check that does not rely on the model
+                    parsed_materials, restored = self._restore_missing(parsed_materials, upper_text, sole_text,
+                                                                       lining_text)
+                    if restored:
+                        errors.append(f"Sample '{tab_name}': the model left out {'; '.join(restored)}. "
+                                      "It was added back; please check where it belongs")
                     logger.info(f"Parsed materials for {tab_name}: {parsed_materials}")
                     
                     # --- Infer Color ---
